@@ -29,14 +29,26 @@
 
 ---
 
+## Support the project
+
+💙 SNiBypass is free, open source and has no ads or trackers. If it helps you, you can support development with crypto — **tap an address in the app** (Home → SUPPORT SNIBYPASS) or copy it here:
+
+| <img src="artwork/donate/bnb.svg" width="22" alt="BNB logo" /> **BNB** · BSC (BEP-20) | <img src="artwork/donate/trx.svg" width="22" alt="TRON logo" /> **TRON** · TRC-20 | <img src="artwork/donate/btc.svg" width="22" alt="Bitcoin logo" /> **Bitcoin** · BTC |
+|---|---|---|
+| `0x7cc924A20F2845B20adA9a376bA994E9195C015F` | `TUA59Mz1M34c8QdhWXvtogz6PdfbrboU2U` | `bc1q9a77axpz3s3c0vpxgegrpg0dfc2lc6jv2u75hs` |
+
+Thank you! 💙
+
+---
+
 ## Contents
 
+- [Support the project](#support-the-project)
 - [The SNiBypass family](#the-snibypass-family) · [SNiBypass for Windows](#snibypass-for-windows)
 - [What's new in 1.1.0](#whats-new-in-110)
 - [Download & install](#download--install) · [Quick start with v2rayNG](#quick-start-with-v2rayng)
 - [How it works](#how-it-works) · [Features](#features) · [App tour](#app-tour)
 - [Relay methods](#relay-methods) · [IP pool, health checks & failover](#ip-pool-health-checks--failover)
-- [Support the project](#support-the-project)
 - [Build from source](#build-from-source) · [Testing](#testing)
 - [Google Play readiness & privacy](#google-play-readiness--privacy)
 - [Project structure](#project-structure) · [Troubleshooting](#troubleshooting) · [FAQ](#faq) · [Credits & license](#credits--license)
@@ -51,9 +63,8 @@
 |---|---|---|---|---|---|
 | **SNiBypass for Windows** | Windows 10/11 x64, Python 3.10+ | Out-of-window decoy `ClientHello` — `mask` / `ghost` | Administrator (WinDivert) | Custom CMD dashboard | [mado3ein/SNiBypass](https://github.com/mado3ein/SNiBypass) |
 | **SNiBypass Android** ← *you are here* | Android 7.0+ (any ABI) | `ClientHello` sharding — `shard` / `shard-max` | **None** | Native Material 3 app | [mado3ein/SNiBypass-Android](https://github.com/mado3ein/SNiBypass-Android) |
-| **SNiBypass Termux** | Android via Termux, Python | Termux port of the Windows decoy relay | Termux only | Terminal menu | [mado3ein/SNiBypass-Termux](https://github.com/mado3ein/SNiBypass-Termux) |
 
-All editions point your client at `127.0.0.1:40443`, keep your real `ClientHello`/SNI untouched and sync targets from the same shared [`ips.txt`](https://github.com/mado3ein/SNiBypass/blob/main/ips.txt).
+Both editions point your client at `127.0.0.1:40443`, keep your real `ClientHello`/SNI untouched and sync targets from the same shared [`ips.txt`](https://github.com/mado3ein/SNiBypass/blob/main/ips.txt).
 
 ### Which edition should I use?
 
@@ -61,7 +72,6 @@ All editions point your client at `127.0.0.1:40443`, keep your real `ClientHello
 |---|---|
 | Bypass DPI on an **Android phone or tablet** without root, with a real app UI, live dashboard and one-tap updates | **SNiBypass Android** (this repo) |
 | Bypass DPI on a **Windows PC** with decoy-packet methods (`mask` / `ghost`), a CMD dashboard and a full CLI | **[SNiBypass for Windows](https://github.com/mado3ein/SNiBypass)** |
-| Run the Windows-style relay **inside Termux** on Android | [SNiBypass Termux](https://github.com/mado3ein/SNiBypass-Termux) |
 
 ---
 
@@ -167,9 +177,22 @@ SNiBypass is installed outside Google Play. Play Protect can show a generic "unk
 2. Open **v2rayNG** and edit the server you want to use:
    - Change **only** the server **address** to `127.0.0.1` and the **port** to `40443`.
    - Keep the real `serverName` / SNI / Host / UUID / path and all TLS settings exactly as they are.
-3. Connect v2rayNG and accept the VPN prompt.
-4. **Important:** exclude **SNiBypass** from the VPN (v2rayNG → Settings → per-app proxy / bypass apps). Otherwise the relay's own outbound connections to the target server are captured by the VPN and loop back.
+3. **Exclude SNiBypass from the VPN** using v2rayNG's per-app proxy — follow [Setting up per-app proxy in v2rayNG](#setting-up-per-app-proxy-in-v2rayng-required) below. This is required: otherwise v2rayNG captures the relay's own outbound connections to the target server and the traffic loops back.
+4. Connect **v2rayNG** and accept the Android VPN prompt if it appears.
 5. Optional: allow **SNiBypass** to run without battery restrictions (Android Settings → Apps → SNiBypass → Battery → Unrestricted) so the foreground service survives aggressive OEM task killers.
+
+### Setting up per-app proxy in v2rayNG (required)
+
+So that the relay's own connections to the target server do not get captured by v2rayNG's VPN, keep **SNiBypass outside the VPN**:
+
+1. Open **v2rayNG** and tap the **☰ menu** (top-left corner).
+2. Tap **Settings**.
+3. Tap **Per-app proxy** (per-app settings).
+4. Turn on **Enable per-app proxy**.
+5. In the app list, find **SNiBypass** and **remove its tick (uncheck it)** so SNiBypass is not routed through the VPN. Keep the other apps you want to tunnel ticked.
+6. Go back and connect v2rayNG.
+
+> **Note:** if your v2rayNG version shows a **bypass mode** option, tick **SNiBypass** as a bypassed app instead (in bypass mode the list means the opposite). Either way the rule is the same: **SNiBypass must not go through the VPN.**
 
 **Test without v2rayNG** (from a PC through `adb forward tcp:40443 tcp:40443`):
 
@@ -290,20 +313,6 @@ The pacing budget is only a safety ceiling: when the jittered plan already fits,
 5. A winning target is marked online with its measured latency; successful probes and relays reset its failure count. A probe-failed target stays `offline` until a later probe or connection succeeds again.
 
 Target rows show `untested`, `online`, `offline` or `cool Ns` plus failure count and latency.
-
----
-
-## Support the project
-
-SNiBypass is free, open source and has no ads or trackers. If it helps you, you can support development with crypto — **tap an address in the app** (Home → SUPPORT SNIBYPASS) or copy it here:
-
-| Network | Address |
-|---|---|
-| **BNB** · BSC (BEP-20) | `0x7cc924A20F2845B20adA9a376bA994E9195C015F` |
-| **TRON** · TRC-20 | `TUA59Mz1M34c8QdhWXvtogz6PdfbrboU2U` |
-| **Bitcoin** · BTC | `bc1q9a77axpz3s3c0vpxgegrpg0dfc2lc6jv2u75hs` |
-
-Thank you! 💙
 
 ---
 
@@ -466,7 +475,7 @@ SNiBypass-Android/
 | Symptom | Fix |
 |---|---|
 | `cannot listen on 127.0.0.1:40443` | The port is busy — close whatever is using it or change the listen port in Settings. |
-| v2rayNG connects but nothing loads / traffic loops | Exclude **SNiBypass** from v2rayNG's VPN (per-app mode / bypass apps). |
+| v2rayNG connects but nothing loads / traffic loops | Enable per-app proxy in v2rayNG and uncheck **SNiBypass** (Settings → Per-app proxy → Enable per-app proxy → remove the tick from SNiBypass) so the relay bypasses the VPN — see [Setting up per-app proxy in v2rayNG](#setting-up-per-app-proxy-in-v2rayng-required). |
 | Client connects but sites do not open | Keep the real `serverName` / Host in v2rayNG and make sure `TARGET_IPS` / `ips.txt` contains your server's real IPs. Try `shard-max` or run **AUTO-TEST**. |
 | Relay stops when the screen is off | Allow the app to run in the background / disable battery optimization for SNiBypass; keep *Keep CPU awake while relay runs* on. |
 | No status notification on Android 13+ | Grant the notification permission when asked (Android Settings → Apps → SNiBypass → Notifications). |
@@ -510,7 +519,7 @@ Made by [**@iMoh4mm4d**](https://t.me/iMoh4mm4d) &nbsp;·&nbsp; Telegram channel
 
 - **Creator:** [@iMoh4mm4d](https://t.me/iMoh4mm4d)
 - **Telegram channel:** [@DevMado3ein](https://t.me/DevMado3ein)
-- Android edition of [SNiBypass](https://github.com/mado3ein/SNiBypass) / [SNiBypass Termux](https://github.com/mado3ein/SNiBypass-Termux).
+- Android edition of [SNiBypass](https://github.com/mado3ein/SNiBypass).
 - UI components: AndroidX AppCompat, AndroidX Core and Material Components for Android (Apache License 2.0). Unit tests use JUnit 4 (Eclipse Public License 1.0) and org.json (JSON License) on the desktop JVM only.
 - Bundled fonts: **Inter** © The Inter Project Authors and **JetBrains Mono** © The JetBrains Mono Project Authors, both under the SIL Open Font License 1.1.
 
