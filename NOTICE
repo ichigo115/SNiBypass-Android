@@ -1,0 +1,49 @@
+SNiBypass Android
+Copyright (C) 2026 SNiBypass contributors
+Crafted by @iMoh4mm4d  (https://t.me/iMoh4mm4d)
+Telegram channel: @DevMado3ein  (https://t.me/DevMado3ein)
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program.  If not, see <https://www.gnu.org/licenses/>.
+
+
+Third-party attribution
+-----------------------
+
+SNiBypass Android is the native Android edition of the SNiBypass project
+(https://github.com/mado3ein/SNiBypass) and replaces the Termux-based relay
+edition.  It does NOT use WinDivert or pydivert and does not inject raw
+packets; it uses only Java standard-library sockets to split the TLS
+ClientHello across small TCP segments.
+
+The TLS ClientHello parser, the relay/failover logic, the tester and the
+URL/IP-list updater are ported from the GPL-3.0 SNiBypass codebase.
+The Windows edition's 517-byte ClientHello template originates from
+patterniha/SNI-Spoofing (https://github.com/patterniha/SNI-Spoofing, GPL-3.0);
+it is not used here.
+
+UI components: AndroidX AppCompat, AndroidX Core and Material Components for
+Android (Apache License 2.0).  Unit tests use JUnit 4 (Eclipse Public License
+1.0) and org.json (JSON License) on the desktop JVM only.
+
+
+Bundled fonts (v1.1.0):
+- Inter (Regular, Medium, SemiBold, Bold, ExtraBold) - Copyright (c) 2016 The
+  Inter Project Authors (https://github.com/rsms/inter), licensed under the
+  SIL Open Font License, Version 1.1. Full text: licenses/OFL-Inter.txt
+- JetBrains Mono (Regular, Medium, Bold) - Copyright 2020 The JetBrains Mono
+  Project Authors (https://github.com/JetBrains/JetBrainsMono), licensed under
+  the SIL Open Font License, Version 1.1. Full text:
+  licenses/OFL-JetBrainsMono.txt
+
+The "network mesh" launcher icon, the About banner artwork and the brand PNG
+are original artwork created for SNiBypass Android (GPL-3.0, like the app).
