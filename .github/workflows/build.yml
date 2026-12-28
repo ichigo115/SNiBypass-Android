@@ -46,22 +46,18 @@ jobs:
           rm -rf _build_hev
           mkdir -p _build_hev
           git clone --recursive --depth 1 https://github.com/heiher/hev-socks5-tunnel.git _build_hev/jni
-          python3 -c '
+                    python3 -c '
           import re
           p = "_build_hev/jni/src/hev-jni.c"
           s = open(p).read()
           s = re.sub(r"FindClass\s*\(\s*env\s*,[^;]*\);", "FindClass (env, \"com/mado3ein/snibypass/TProxyService\");", s)
-          out, in_m = [], False
-          for l in s.splitlines(True):
-              if "native_methods" in l and "{" in l:
-                  in_m = True; out.append(l)
-              elif in_m and "};" in l:
-                  in_m = False; out.append(l)
-              elif not in_m or any(k in l for k in ["\"TProxyStartService\"", "\"TProxyStopService\"", "\"TProxyGetStats\""]):
-                  out.append(l)
-          open(p, "w").writelines(out)
+          def fix_m(m):
+              bs = re.findall(r"\{[^{}]*\}", m.group(1))
+              ks = [b for b in bs if any(k in b for k in ["TProxyStartService", "TProxyStopService", "TProxyGetStats"])]
+              return "native_methods[] = {\n" + ",\n".join(ks) + "\n};" if ks else m.group(0)
+          s = re.sub(r"native_methods\[\]\s*=\s*\{(.*?)\};", fix_m, s, flags=re.S)
+          open(p, "w").write(s)
           '
-
           cd _build_hev
           "$ANDROID_NDK_HOME/ndk-build" -j"$(nproc)" \
             NDK_PROJECT_PATH=. \
