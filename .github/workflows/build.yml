@@ -46,7 +46,7 @@ jobs:
           rm -rf _build_hev
           mkdir -p _build_hev
           git clone --recursive --depth 1 https://github.com/heiher/hev-socks5-tunnel.git _build_hev/jni
-                           sed -i 's|FindClass *( *env,[^)]*)|FindClass (env, "com/mado3ein/snibypass/TProxyService")|g' _build_hev/jni/src/hev-jni.c
+                     sed -i 's|FindClass *( *env,.*);|FindClass (env, "com/mado3ein/snibypass/TProxyService");|g' _build_hev/jni/src/hev-jni.c
           cd _build_hev
           "$ANDROID_NDK_HOME/ndk-build" -j"$(nproc)" \
             NDK_PROJECT_PATH=. \
