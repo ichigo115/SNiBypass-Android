@@ -10,6 +10,7 @@ import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -50,6 +51,8 @@ import java.util.Map;
 
 public class MainActivity extends AppCompatActivity {
 
+    private static final int REQ_VPN_CONSENT = 901;
+
     private Engine engine;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -67,8 +70,9 @@ public class MainActivity extends AppCompatActivity {
     private static final String UI_PREFS = "sbi_ui";
     private static final String PREF_DONATE_SHOW = "donate_show";
     private static final String PREF_DONATE_EXPANDED = "donate_expanded";
+    private static final String PREF_VPN_DIRECT = "vpn_direct_mode";
+    private static final String PREF_INIT_V2 = "init_v2_defaults";
 
-    /** Donation wallet addresses (shown on the support card; tap to copy). */
     public static final String ADDR_BNB = "0x7cc924A20F2845B20adA9a376bA994E9195C015F";
     public static final String ADDR_TRON = "TUA59Mz1M34c8QdhWXvtogz6PdfbrboU2U";
     public static final String ADDR_BTC = "bc1q9a77axpz3s3c0vpxgegrpg0dfc2lc6jv2u75hs";
@@ -77,6 +81,7 @@ public class MainActivity extends AppCompatActivity {
     private String lastPreviewSignature = "";
     private String lastPoolSignature = "\u0000";
     private int lastUiState = -1;
+    private boolean lastVpnModeUi = true;
 
     // top + nav
     private TextView topStatus;
@@ -92,7 +97,7 @@ public class MainActivity extends AppCompatActivity {
     private View donateBody;
     private ImageView donateChevron;
     private TextView donateSubtitle;
-    private boolean donateExpanded = true;
+    private boolean donateExpanded = false;
     private TextView homeAddress;
     private MaterialButton btnToggle;
     private ChipGroup methodGroup;
@@ -171,6 +176,8 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         engine = Engine.get(getFilesDir());
+        engine.setNativeLibDir(getApplicationInfo().nativeLibraryDir);
+        applyV2DefaultsIfFirstRun();
         bindViews();
         setupNavigation();
         setupListeners();
@@ -179,6 +186,24 @@ public class MainActivity extends AppCompatActivity {
         maybeAutoCheckUpdate();
         requestNotificationPermissionIfNeeded();
         selectTab(0);
+    }
+
+    private void applyV2DefaultsIfFirstRun() {
+        SharedPreferences ui = getUiPrefs();
+        boolean vpnMode = ui.getBoolean(PREF_VPN_DIRECT, true);
+        Config cfg = engine.config();
+        cfg.VPN_DIRECT_MODE = vpnMode;
+        if (!ui.getBoolean(PREF_INIT_V2, false)) {
+            cfg.METHOD = "shard-max"; // Default to Max-DPI (ciadpi Fake SNI + OOB + TLSRec)
+            cfg.VPN_DIRECT_MODE = true;
+            cfg.save();
+            ui.edit()
+                    .putBoolean(PREF_INIT_V2, true)
+                    .putBoolean(PREF_VPN_DIRECT, true)
+                    .putBoolean(PREF_DONATE_EXPANDED, false)
+                    .apply();
+            LogBus.info("Max-DPI v2 آماده است: با یک کلیک VPN + Fake SNI فعال می‌شود (برای تغییر پروفایل روی نوار آدرس بزن).");
+        }
     }
 
     @Override
@@ -200,6 +225,20 @@ public class MainActivity extends AppCompatActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         refreshTick();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_VPN_CONSENT) {
+            if (resultCode == RESULT_OK) {
+                RelayAndroidService.send(this, RelayAndroidService.ACTION_START);
+                LogBus.info("starting one-click VPN + DPI engine...");
+                refreshTick();
+            } else {
+                snack("مجوز VPN تایید نشد");
+            }
+        }
     }
 
     private void bindViews() {
@@ -224,6 +263,12 @@ public class MainActivity extends AppCompatActivity {
         chipShard = findViewById(R.id.chip_shard);
         chipShardMax = findViewById(R.id.chip_shard_max);
         chipOff = findViewById(R.id.chip_off);
+
+        // Relabel existing chips programmatically (zero XML changes required)
+        chipShard.setText("TLS+SHARD");
+        chipShardMax.setText("MAX-DPI");
+        chipOff.setText("OFF");
+
         statConnections = findViewById(R.id.stat_connections);
         statActive = findViewById(R.id.stat_active);
         statShards = findViewById(R.id.stat_shards);
@@ -238,7 +283,7 @@ public class MainActivity extends AppCompatActivity {
         btnAutotest = findViewById(R.id.btn_autotest);
         autotestResult = findViewById(R.id.autotest_result);
         homeLog = findViewById(R.id.home_log);
-        homeLog.setMaxLines(8);
+        homeLog.setMaxLines(10);
         homeLog.setEllipsize(TextUtils.TruncateAt.END);
 
         poolSyncInfo = findViewById(R.id.pool_sync_info);
@@ -316,9 +361,17 @@ public class MainActivity extends AppCompatActivity {
 
     private void setupListeners() {
         btnToggle.setOnClickListener(v -> toggleRelay());
+        btnToggle.setOnLongClickListener(v -> {
+            showStrategyDialog();
+            return true;
+        });
+        homeAddress.setOnClickListener(v -> showStrategyDialog());
+        chipShardMax.setOnLongClickListener(v -> {
+            showStrategyDialog();
+            return true;
+        });
         findViewById(R.id.btn_copy).setOnClickListener(v -> copyAddress());
 
-        // Support / donation card: header expands or collapses, each address copies on tap.
         donateHeader.setOnClickListener(v -> setDonateExpanded(!donateExpanded, true));
         findViewById(R.id.donate_bnb).setOnClickListener(v -> copyText("BNB address", ADDR_BNB));
         findViewById(R.id.donate_tron).setOnClickListener(v -> copyText("TRON address", ADDR_TRON));
@@ -386,7 +439,105 @@ public class MainActivity extends AppCompatActivity {
                 runUpdateCheck();
             }
         });
-        settingsVersion.setText("SNiBypass " + Config.VERSION + " · Android edition");
+        settingsVersion.setText("SNiBypass " + Config.VERSION + " · One-Click VPN + Max-DPI");
+    }
+
+    // ------------------------------------------------------------------ Max-DPI Strategy & Mode Dialog
+    private void showStrategyDialog() {
+        Config cfg = engine.config();
+        List<String> items = new ArrayList<>();
+        items.add(cfg.VPN_DIRECT_MODE
+                ? "✓ حالت فعلی: VPN تک‌کلیک (تغییر به رله کلاسیک v2rayNG)"
+                : "○ حالت فعلی: رله کلاسیک (تغییر به VPN تک‌کلیک)");
+        for (CiaDpiEngine.Preset p : CiaDpiEngine.PRESETS) {
+            String mark = (cfg.CIADPI_ARGS.isEmpty() && p.id.equals(cfg.CIADPI_PRESET)) ? "● " : "   ";
+            items.add(mark + p.label);
+        }
+        items.add("⚙ تنظیم دامنه Fake SNI (فعلی: " + cfg.FAKE_SNI + ")");
+        items.add("⌨ دستور سفارشی ciadpi (پیشرفته)");
+
+        new AlertDialog.Builder(this)
+                .setTitle("تنظیمات Max-DPI و حالت VPN")
+                .setItems(items.toArray(new String[0]), (dialog, which) -> {
+                    if (which == 0) {
+                        boolean nextMode = !cfg.VPN_DIRECT_MODE;
+                        cfg.VPN_DIRECT_MODE = nextMode;
+                        cfg.save();
+                        getUiPrefs().edit().putBoolean(PREF_VPN_DIRECT, nextMode).apply();
+                        lastUiState = -1;
+                        if (engine.isRunning() || engine.isStarting()) {
+                            RelayAndroidService.send(this, RelayAndroidService.ACTION_STOP);
+                        }
+                        snack(nextMode ? "حالت VPN تک‌کلیک فعال شد" : "حالت کلاسیک (برای v2rayNG) فعال شد");
+                        refreshTick();
+                    } else if (which <= CiaDpiEngine.PRESETS.size()) {
+                        CiaDpiEngine.Preset picked = CiaDpiEngine.PRESETS.get(which - 1);
+                        cfg.CIADPI_PRESET = picked.id;
+                        cfg.CIADPI_ARGS = "";
+                        cfg.METHOD = "shard-max";
+                        cfg.save();
+                        LogBus.ok("پروفایل Max-DPI تغییر کرد: " + picked.label);
+                        snack("پروفایل انتخاب شد: " + picked.id);
+                        if (engine.isRunning() || engine.isStarting()) {
+                            RelayAndroidService.send(this, RelayAndroidService.ACTION_RESTART);
+                        }
+                        refreshTick();
+                    } else if (which == CiaDpiEngine.PRESETS.size() + 1) {
+                        showTextInputDialog("دامنه Fake SNI", "مثلاً aparat.com یا digikala.com", cfg.FAKE_SNI, val -> {
+                            if (!val.isEmpty()) {
+                                cfg.FAKE_SNI = val;
+                                cfg.save();
+                                snack("Fake SNI ذخیره شد: " + val);
+                                if (engine.isRunning()) {
+                                    RelayAndroidService.send(this, RelayAndroidService.ACTION_RESTART);
+                                }
+                                refreshTick();
+                            }
+                        });
+                    } else {
+                        showTextInputDialog("آرگومان سفارشی ciadpi",
+                                "--fake -1 --ttl 5 --fake-sni aparat.com --tlsrec 1+s",
+                                cfg.CIADPI_ARGS, val -> {
+                                    cfg.CIADPI_ARGS = val;
+                                    cfg.METHOD = "shard-max";
+                                    cfg.save();
+                                    snack(val.isEmpty() ? "برگشت به پروفایل آماده" : "دستور سفارشی ذخیره شد");
+                                    if (engine.isRunning()) {
+                                        RelayAndroidService.send(this, RelayAndroidService.ACTION_RESTART);
+                                    }
+                                    refreshTick();
+                                });
+                    }
+                })
+                .setNegativeButton("بستن", null)
+                .show();
+    }
+
+    private interface TextCallback {
+        void onText(String value);
+    }
+
+    private void showTextInputDialog(String title, String hint, String current, TextCallback cb) {
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        input.setText(current == null ? "" : current);
+        input.setSingleLine(true);
+        input.setTypeface(ResourcesCompat.getFont(this, R.font.jetbrains_mono));
+        input.setTextColor(color(R.color.text));
+        input.setHintTextColor(color(R.color.dim));
+        FrameLayout wrap = new FrameLayout(this);
+        int pad = dp(20);
+        wrap.setPadding(pad, dp(8), pad, 0);
+        wrap.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(wrap)
+                .setNegativeButton("لغو", null)
+                .setPositiveButton("ذخیره", (d, w) -> {
+                    String val = input.getText() == null ? "" : input.getText().toString().trim();
+                    cb.onText(val);
+                })
+                .show();
     }
 
     // ------------------------------------------------------------------ github update check
@@ -450,19 +601,15 @@ public class MainActivity extends AppCompatActivity {
                                 + "\nTap here to download the update";
                         url = checked.downloadUrl == null ? "" : checked.downloadUrl;
                         tone = color(R.color.green);
-                        LogBus.ok("update check: new version v" + checked.latestVersion
-                                + " is available (current v" + checked.currentVersion + ")");
                     } else {
-                        status = "UP TO DATE · you have the latest version (v" + checked.currentVersion + ")";
+                        status = "UP TO DATE · v" + checked.currentVersion;
                         tone = color(R.color.muted);
-                        LogBus.info("update check: you have the latest version (v" + checked.currentVersion + ")");
                     }
                 } else {
                     String err = checked != null && !checked.error.isEmpty() ? checked.error
                             : (error == null ? "network error" : error);
                     status = "Check failed · " + err;
                     tone = color(R.color.red);
-                    LogBus.warn("update check failed: " + err);
                 }
                 lastUpdateUrl = url;
                 settingsUpdateStatus.setText(status);
@@ -485,9 +632,11 @@ public class MainActivity extends AppCompatActivity {
         Config cfg = engine.config();
         boolean running = snap.running;
         boolean starting = engine.isStarting() && !running;
+        boolean vpnMode = cfg.VPN_DIRECT_MODE;
         int state = running ? 2 : (starting ? 1 : 0);
-        if (state != lastUiState) {
+        if (state != lastUiState || vpnMode != lastVpnModeUi) {
             lastUiState = state;
+            lastVpnModeUi = vpnMode;
             if (state == 1) {
                 topStatus.setText("● STARTING");
                 topStatus.setTextColor(color(R.color.amber));
@@ -499,11 +648,11 @@ public class MainActivity extends AppCompatActivity {
                 btnToggle.setTextColor(color(R.color.bg));
                 btnToggle.setIconTint(ColorStateList.valueOf(color(R.color.bg)));
             } else if (state == 2) {
-                topStatus.setText("● RUNNING");
+                topStatus.setText(vpnMode ? "● VPN ON" : "● RUNNING");
                 topStatus.setTextColor(color(R.color.green));
                 topStatus.setBackgroundResource(R.drawable.bg_status_running);
                 btnToggle.setEnabled(true);
-                btnToggle.setText("STOP RELAY");
+                btnToggle.setText(vpnMode ? "STOP VPN" : "STOP RELAY");
                 btnToggle.setIconResource(R.drawable.ic_stop);
                 btnToggle.setBackgroundTintList(ColorStateList.valueOf(color(R.color.red)));
                 btnToggle.setTextColor(color(R.color.bg));
@@ -513,7 +662,7 @@ public class MainActivity extends AppCompatActivity {
                 topStatus.setTextColor(color(R.color.red));
                 topStatus.setBackgroundResource(R.drawable.bg_status_stopped);
                 btnToggle.setEnabled(true);
-                btnToggle.setText("START RELAY");
+                btnToggle.setText(vpnMode ? "START VPN (MAX-DPI)" : "START RELAY");
                 btnToggle.setIconResource(R.drawable.ic_play);
                 btnToggle.setBackgroundTintList(ColorStateList.valueOf(color(R.color.green)));
                 btnToggle.setTextColor(color(R.color.textOnBright));
@@ -522,7 +671,10 @@ public class MainActivity extends AppCompatActivity {
         }
 
         int port = running && relay.getLocalPort() > 0 ? relay.getLocalPort() : cfg.LISTEN_PORT;
-        setTextIfChanged(homeAddress, cfg.LISTEN_HOST + ":" + port);
+        String addrLabel = vpnMode
+                ? ("VPN · " + ("shard-max".equals(cfg.METHOD) ? cfg.CIADPI_PRESET + " (" + cfg.FAKE_SNI + ")" : cfg.METHOD) + " ▾")
+                : (cfg.LISTEN_HOST + ":" + port + " (Classic ▾)");
+        setTextIfChanged(homeAddress, addrLabel);
 
         int checkedId = "shard-max".equals(cfg.METHOD) ? R.id.chip_shard_max
                 : ("off".equals(cfg.METHOD) ? R.id.chip_off : R.id.chip_shard);
@@ -539,12 +691,14 @@ public class MainActivity extends AppCompatActivity {
         setTextIfChanged(statTrafficNote, "DOWN · UP " + formatBytes(snap.bytesUp));
 
         String targetState;
-        if (snap.targetsTested > 0) {
-            targetState = snap.targetsHealthy + "/" + snap.targetsTotal + " online";
+        if (vpnMode) {
+            targetState = "VPN Direct (DoH + QUIC-Drop) · Tap address bar to tune";
+        } else if (snap.targetsTested > 0) {
+            targetState = snap.targetsHealthy + "/" + snap.targetsTotal + " online · IP sync " + formatAge(cfg);
         } else {
-            targetState = snap.targetsTotal + " targets · untested";
+            targetState = snap.targetsTotal + " targets · untested · IP sync " + formatAge(cfg);
         }
-        setTextIfChanged(homeTargetsSummary, targetState + " · IP sync " + formatAge(cfg));
+        setTextIfChanged(homeTargetsSummary, targetState);
 
         renderHomeTargets(snap.rows);
         renderHomeLog();
@@ -670,7 +824,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void renderHomeLog() {
         List<LogBus.Entry> entries = LogBus.snapshot();
-        int from = Math.max(0, entries.size() - 7);
+        int from = Math.max(0, entries.size() - 9);
         StringBuilder sb = new StringBuilder();
         for (int i = from; i < entries.size(); i++) {
             LogBus.Entry e = entries.get(i);
@@ -731,27 +885,35 @@ public class MainActivity extends AppCompatActivity {
         logsScroll.post(() -> logsScroll.fullScroll(View.FOCUS_DOWN));
     }
 
-    // ------------------------------------------------------------------ relay actions
+    // ------------------------------------------------------------------ one-click VPN / relay toggle
     private void toggleRelay() {
         if (engine.isRunning()) {
             RelayAndroidService.send(this, RelayAndroidService.ACTION_STOP);
-            LogBus.info("stopping relay...");
+            LogBus.info("stopping...");
             refreshTick();
             return;
         }
         if (engine.isStarting()) {
             return;
         }
+        if (engine.config().VPN_DIRECT_MODE) {
+            Intent consent = VpnService.prepare(this);
+            if (consent != null) {
+                startActivityForResult(consent, REQ_VPN_CONSENT);
+                return;
+            }
+        }
         RelayAndroidService.send(this, RelayAndroidService.ACTION_START);
-        LogBus.info("starting relay...");
+        LogBus.info(engine.config().VPN_DIRECT_MODE ? "starting one-click VPN..." : "starting relay...");
         refreshTick();
     }
 
     private void copyAddress() {
-        String text = homeAddress.getText().toString();
+        Config cfg = engine.config();
+        String text = cfg.LISTEN_HOST + ":" + cfg.LISTEN_PORT;
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("SNiBypass relay", text));
+            cm.setPrimaryClip(ClipData.newPlainText("SNiBypass", text));
             snack("Copied " + text);
         }
     }
@@ -779,7 +941,6 @@ public class MainActivity extends AppCompatActivity {
         applyDonatePrefs();
     }
 
-    /** Copies {@code text} to the clipboard and confirms it with a snackbar. */
     private void copyText(String label, String text) {
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm == null) {
@@ -888,6 +1049,7 @@ public class MainActivity extends AppCompatActivity {
         poolSyncBtn.setAlpha(busySync ? 0.5f : 1f);
     }
 
+    // ------------------------------------------------------------------ Auto-Strategy Finder & Diagnostic
     private void runAutoTest() {
         if (busyAutotest) {
             return;
@@ -904,51 +1066,103 @@ public class MainActivity extends AppCompatActivity {
         }
         raw = raw.trim().toLowerCase(Locale.US);
         if (raw.isEmpty() || raw.contains(" ")) {
-            snack("Enter a valid domain, e.g. www.google.com");
+            snack("دامنه معتبر وارد کن، مثلاً youtube.com");
             return;
         }
         final String domain = raw;
+        final String nativeDir = getApplicationInfo().nativeLibraryDir;
         busyAutotest = true;
         btnAutotest.setEnabled(false);
         btnAutotest.setText("…");
-        autotestResult.setText("Resolving " + domain + " over DoH...");
+        autotestResult.setText("مرحله ۱: یافتن IP واقعی " + domain + " با DoH...");
         final Config cfg = engine.config();
+
         new Thread(() -> {
             StringBuilder lines = new StringBuilder();
+            String bestPreset = null;
+            double bestMs = Double.MAX_VALUE;
+            boolean smartShardPassed = false;
             try {
-                Tester.ResolveResult resolved = Tester.resolve(domain, 6.0);
+                Tester.ResolveResult resolved = Tester.resolve(domain, 5.0);
                 if (resolved.ip == null) {
-                    lines.append("FAIL  resolve  ").append(resolved.note);
+                    lines.append("FAIL  DNS     ").append(resolved.note);
                 } else {
-                    lines.append("target ").append(resolved.ip).append(":443  (").append(resolved.note).append(")\n");
-                    for (String method : Config.METHODS) {
-                        Tester.TestResult r = Tester.testMethod(cfg, method, domain, resolved.ip, 443, 8.0, "/");
-                        lines.append(r.line());
-                        if (r.shards > 0) {
-                            lines.append("  ·  ").append(r.shards).append(" frag");
-                        }
-                        lines.append('\n');
-                        final String partial = lines.toString();
-                        runOnUiThread(() -> {
-                            if (!isFinishing()) {
-                                autotestResult.setText(partial);
-                            }
-                        });
+                    lines.append("IP: ").append(resolved.ip).append(":443  (").append(resolved.note).append(")\n");
+                    if (DpiDiag.isLikelyPoisonedIp(resolved.ip)) {
+                        lines.append("⚠ هشدار: IP مسموم DNS شناسایی شد!\n");
                     }
-                    LogBus.info("auto-test " + domain + " done");
+
+                    // 1. Baseline (off)
+                    Tester.TestResult offRes = Tester.testMethod(cfg, "off", domain, resolved.ip, 443, 5.0, "/");
+                    lines.append(offRes.line()).append("\n");
+                    postAutotestText(lines.toString());
+
+                    // 2. Upgraded Java TLS Record Split + Smart SNI Shard
+                    Tester.TestResult smartRes = Tester.testSmartRecordSplit(cfg, domain, resolved.ip, 443, 6.0);
+                    lines.append(smartRes.line()).append("\n");
+                    if (smartRes.ok) {
+                        smartShardPassed = true;
+                    }
+                    postAutotestText(lines.toString());
+
+                    // 3. Native ciadpi strategies (Fake SNI / TTL / OOB / Disorder / TLSRec)
+                    if (CiaDpiEngine.isBinaryAvailable(nativeDir)) {
+                        for (CiaDpiEngine.Preset preset : CiaDpiEngine.PRESETS) {
+                            Tester.TestResult r = Tester.testCiaDpiPreset(
+                                    nativeDir, preset, cfg.FAKE_SNI, domain, resolved.ip, 443, 6.0);
+                            lines.append(r.line()).append("\n");
+                            if (r.ok && r.latencyMs != null && r.latencyMs < bestMs) {
+                                bestMs = r.latencyMs;
+                                bestPreset = preset.id;
+                            }
+                            postAutotestText(lines.toString());
+                        }
+                    } else {
+                        lines.append("INFO  libciadpi.so یافت نشد (فقط حالت جاوا تست شد)\n");
+                    }
+
+                    if (bestPreset != null) {
+                        cfg.CIADPI_PRESET = bestPreset;
+                        cfg.CIADPI_ARGS = "";
+                        cfg.METHOD = "shard-max";
+                        cfg.save();
+                        lines.append("\n✓ برنده خودکار انتخاب شد: ").append(bestPreset)
+                                .append(String.format(Locale.US, " (%.0f ms)", bestMs));
+                        LogBus.ok("AUTO-TEST برنده برای " + domain + ": " + bestPreset);
+                    } else if (smartShardPassed) {
+                        cfg.METHOD = "shard";
+                        cfg.save();
+                        lines.append("\n✓ روش TLS+SHARD روی این شبکه موفق بود و انتخاب شد.");
+                        LogBus.ok("AUTO-TEST: TLS+SHARD برای " + domain + " موفق شد");
+                    } else {
+                        lines.append("\n✖ هیچ روشی عبور نکرد: احتمالاً خود IP مقصد مسدود (IP-Block) است.");
+                        LogBus.warn("AUTO-TEST: عبور ناموفق برای " + domain + " (احتمال IP-Block)");
+                    }
                 }
             } catch (RuntimeException e) {
                 lines.append("FAIL  ").append(e.getMessage() == null ? e.toString() : e.getMessage());
             }
             final String finalText = lines.toString();
+            final boolean shouldRestart = (bestPreset != null || smartShardPassed) && engine.isRunning();
             runOnUiThread(() -> {
                 busyAutotest = false;
                 btnAutotest.setEnabled(true);
                 btnAutotest.setText("RUN");
                 autotestResult.setText(finalText);
+                if (shouldRestart) {
+                    RelayAndroidService.send(this, RelayAndroidService.ACTION_RESTART);
+                }
                 refreshTick();
             });
         }, "sb-ui-autotest").start();
+    }
+
+    private void postAutotestText(String text) {
+        runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed()) {
+                autotestResult.setText(text);
+            }
+        });
     }
 
     private void removeTarget(String key) {
@@ -959,7 +1173,6 @@ public class MainActivity extends AppCompatActivity {
         }
         boolean removed = cfg.TARGET_IPS.remove(key);
         if (!removed) {
-            // try matching by ip (target list may include default port differences)
             String ip = key.contains(":") ? key.substring(0, key.indexOf(':')) : key;
             for (int i = 0; i < cfg.TARGET_IPS.size(); i++) {
                 if (cfg.TARGET_IPS.get(i).startsWith(ip + ":")) {
@@ -1052,7 +1265,7 @@ public class MainActivity extends AppCompatActivity {
         switchKeepAwake.setChecked(cfg.KEEP_CPU_AWAKE);
         SharedPreferences ui = getUiPrefs();
         switchShowDonate.setChecked(ui.getBoolean(PREF_DONATE_SHOW, true));
-        donateExpanded = ui.getBoolean(PREF_DONATE_EXPANDED, true);
+        donateExpanded = ui.getBoolean(PREF_DONATE_EXPANDED, false);
         applyDonatePrefs();
         updateSettingsStatus();
     }
@@ -1121,8 +1334,8 @@ public class MainActivity extends AppCompatActivity {
             }
             lastPreviewSignature = "";
             refreshTick();
-            snack(optimal ? "Optimal profile applied" + (wasRunning ? " · relay restarting" : "")
-                    : "Settings saved" + (wasRunning ? " · relay restarting" : ""));
+            snack(optimal ? "Optimal profile applied" + (wasRunning ? " · restarting" : "")
+                    : "Settings saved" + (wasRunning ? " · restarting" : ""));
         } catch (IllegalArgumentException e) {
             snack(e.getMessage());
         }
@@ -1156,7 +1369,6 @@ public class MainActivity extends AppCompatActivity {
         return value;
     }
 
-    // ------------------------------------------------------------------ misc helpers
     private void requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= 33
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)

@@ -10,7 +10,9 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -26,9 +28,9 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
- * End-to-end relay test: resolves the domain over DoH (or system DNS), starts
- * a temporary relay on an ephemeral loopback port and performs a real TLS
- * handshake + HTTP request through the chosen method.
+ * End-to-end relay + DPI strategy tester.
+ * Keeps original testMethod/dohResolve intact for JVM tests, and adds
+ * testCiaDpiStrategy + testSmartRecordSplit for automated Iranian DPI benchmarking.
  */
 public final class Tester {
 
@@ -65,7 +67,11 @@ public final class Tester {
 
     public static ResolveResult dohResolve(String domain, double timeoutSec) {
         List<String> errors = new ArrayList<>();
-        String[] endpoints = {"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"};
+        String[] endpoints = {
+                "https://1.1.1.1/dns-query",
+                "https://1.0.0.1/dns-query",
+                "https://8.8.8.8/dns-query"
+        };
         for (String endpoint : endpoints) {
             HttpURLConnection conn = null;
             try {
@@ -74,7 +80,7 @@ public final class Tester {
                 conn.setConnectTimeout((int) Math.max(500, timeoutSec * 1000));
                 conn.setReadTimeout((int) Math.max(500, timeoutSec * 1000));
                 conn.setRequestProperty("Accept", "application/dns-json");
-                conn.setRequestProperty("User-Agent", "SNiBypass-Android/1.0");
+                conn.setRequestProperty("User-Agent", "SNiBypass-Android/2.0");
                 int code = conn.getResponseCode();
                 if (code != 200) {
                     errors.add(endpoint + ": HTTP " + code);
@@ -144,10 +150,6 @@ public final class Tester {
         return false;
     }
 
-    /**
-     * Starts a temporary relay with {@code method} and makes a real HTTPS
-     * request through it using the platform's certificate trust store.
-     */
     public static TestResult testMethod(Config cfg, String method, String domain, String ip,
                                         int port, double timeoutSec, String path) {
         SSLContext ctx;
@@ -159,11 +161,6 @@ public final class Tester {
         return testMethod(cfg, method, domain, ip, port, timeoutSec, path, ctx);
     }
 
-    /**
-     * Package-private hook that accepts a custom client context. Only the JVM
-     * tests use it (with a self-signed loopback server); production code above
-     * always validates certificates against the system trust store.
-     */
     static TestResult testMethod(Config cfg, String method, String domain, String ip,
                                  int port, double timeoutSec, String path, SSLContext clientContext) {
         String m = method == null ? "" : method.toLowerCase(Locale.US);
@@ -176,6 +173,7 @@ public final class Tester {
             return result;
         }
         Config tmp = cfg.copy();
+        tmp.VPN_DIRECT_MODE = false;
         tmp.METHOD = m;
         tmp.LISTEN_HOST = "127.0.0.1";
         tmp.LISTEN_PORT = 0;
@@ -200,74 +198,16 @@ public final class Tester {
             if (localPort <= 0) {
                 throw new IllegalStateException("test relay did not open a local port");
             }
-            SSLContext ctx = clientContext;
             Socket raw = new Socket();
             raw.connect(new InetSocketAddress("127.0.0.1", localPort),
                     (int) Math.max(1000, timeoutSec * 1000));
             raw.setTcpNoDelay(true);
             raw.setSoTimeout((int) Math.max(1000, timeoutSec * 1000));
-            if (ctx != null) {
-                tls = (SSLSocket) ctx.getSocketFactory().createSocket(raw, domain, port, true);
-            } else {
-                tls = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
-                        .createSocket(raw, domain, port, true);
-            }
-            tls.setSoTimeout((int) Math.max(1000, timeoutSec * 1000));
-            long tlsStart = System.nanoTime();
-            tls.startHandshake();
-            double handshakeMs = Math.round(((System.nanoTime() - tlsStart) / 1_000_000.0) * 10.0) / 10.0;
-
-            String request = "GET " + path + " HTTP/1.1\r\n"
-                    + "Host: " + domain + "\r\n"
-                    + "User-Agent: SNiBypass-Android-Test/1.0\r\n"
-                    + "Accept: */*\r\n"
-                    + "Connection: close\r\n\r\n";
-            OutputStream out = tls.getOutputStream();
-            out.write(request.getBytes(StandardCharsets.US_ASCII));
-            out.flush();
-
-            ByteArrayOutputStream data = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            InputStream in = tls.getInputStream();
-            while (data.size() < 8192) {
-                try {
-                    int n = in.read(buf, 0, Math.min(buf.length, 8192 - data.size()));
-                    if (n < 0) {
-                        break;
-                    }
-                    data.write(buf, 0, n);
-                } catch (SocketTimeoutException e) {
-                    break;
-                }
-            }
-            result.latencyMs = handshakeMs;
-            byte[] bytes = data.toByteArray();
-            if (bytes.length >= 5 && new String(bytes, 0, 5, StandardCharsets.US_ASCII).equals("HTTP/")) {
-                String head = new String(bytes, StandardCharsets.ISO_8859_1);
-                int eol = head.indexOf("\r\n");
-                result.httpStatus = (eol >= 0 ? head.substring(0, eol) : head).trim();
-                result.ok = true;
-            } else if (bytes.length > 0) {
-                result.httpStatus = bytes.length + " bytes (non-HTTP reply)";
-                result.ok = true;
-            } else {
-                result.error = "TLS handshake ok but empty reply (DPI reset or server closed)";
-            }
-        } catch (SSLException e) {
-            result.error = "TLS handshake failed: " + trim(String.valueOf(e.getMessage()), 120);
-        } catch (SocketTimeoutException e) {
-            result.error = String.format(Locale.US, "timeout after %.0fs", timeoutSec);
+            tls = wrapAndTestHttps(raw, domain, port, path, timeoutSec, clientContext, result);
         } catch (Exception e) {
-            String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            result.error = trim(msg, 160);
+            classifyTestException(e, timeoutSec, result);
         } finally {
-            if (tls != null) {
-                try {
-                    tls.close();
-                } catch (IOException ignored) {
-                    // ignore
-                }
-            }
+            closeQuietly(tls);
             try {
                 result.shards = (int) service.snapshot().shardChunks;
             } catch (RuntimeException ignored) {
@@ -279,6 +219,174 @@ public final class Tester {
             }
         }
         return result;
+    }
+
+    /** Benchmarks our Java TLS Record Split + Smart SNI Shard directly via SOCKS5. */
+    public static TestResult testSmartRecordSplit(Config cfg, String domain, String ip,
+                                                  int port, double timeoutSec) {
+        TestResult result = new TestResult();
+        result.method = "tlsrec+shard";
+        result.domain = domain;
+        result.target = ip + ":" + port;
+
+        Config tmp = cfg.copy();
+        tmp.VPN_DIRECT_MODE = true;
+        tmp.METHOD = "shard";
+        tmp.TLS_RECORD_SPLIT = true;
+        tmp.LISTEN_HOST = "127.0.0.1";
+        tmp.LISTEN_PORT = 0;
+        tmp.CONNECT_TIMEOUT = Math.min(4.0, Math.max(1.5, timeoutSec / 2.0));
+        tmp.HEALTH_INTERVAL = 0;
+        tmp.normalize();
+
+        RelayService service = new RelayService(tmp, new TargetPool(new ArrayList<>()));
+        SSLSocket tls = null;
+        try {
+            service.start();
+            int localPort = service.getLocalPort();
+            Socket raw = Socks5.connectViaSocks5("127.0.0.1", localPort, ip, port,
+                    (int) Math.max(1500, timeoutSec * 1000));
+            raw.setSoTimeout((int) Math.max(1500, timeoutSec * 1000));
+            tls = wrapAndTestHttps(raw, domain, port, "/", timeoutSec, null, result);
+        } catch (Exception e) {
+            classifyTestException(e, timeoutSec, result);
+        } finally {
+            closeQuietly(tls);
+            result.shards = (int) service.snapshot().shardChunks;
+            service.stop();
+        }
+        return result;
+    }
+
+    /** Benchmarks a specific native ciadpi preset (Fake SNI / TTL / OOB / Disorder / TLSRec). */
+    public static TestResult testCiaDpiPreset(String nativeLibDir, CiaDpiEngine.Preset preset,
+                                              String fakeSni, String domain, String ip,
+                                              int port, double timeoutSec) {
+        TestResult result = new TestResult();
+        result.method = preset.id;
+        result.domain = domain;
+        result.target = ip + ":" + port;
+
+        int freePort = findFreePort();
+        if (freePort <= 0) {
+            result.error = "no free local port";
+            return result;
+        }
+        String sni = (fakeSni == null || fakeSni.trim().isEmpty()) ? "aparat.com" : fakeSni.trim();
+        String args = preset.argsTemplate.replace("{SNI}", sni);
+        CiaDpiEngine.Handle handle = CiaDpiEngine.startInstance(nativeLibDir, freePort, args, preset.id, false);
+        if (handle == null) {
+            result.error = "ciadpi unavailable";
+            return result;
+        }
+        SSLSocket tls = null;
+        try {
+            Socket raw = Socks5.connectViaSocks5("127.0.0.1", freePort, ip, port,
+                    (int) Math.max(1500, timeoutSec * 1000));
+            raw.setSoTimeout((int) Math.max(1500, timeoutSec * 1000));
+            tls = wrapAndTestHttps(raw, domain, port, "/", timeoutSec, null, result);
+        } catch (Exception e) {
+            classifyTestException(e, timeoutSec, result);
+        } finally {
+            closeQuietly(tls);
+            handle.stop();
+        }
+        return result;
+    }
+
+    private static SSLSocket wrapAndTestHttps(Socket raw, String domain, int port, String path,
+                                              double timeoutSec, SSLContext clientContext,
+                                              TestResult result) throws IOException {
+        SSLSocket tls;
+        if (clientContext != null) {
+            tls = (SSLSocket) clientContext.getSocketFactory().createSocket(raw, domain, port, true);
+        } else {
+            tls = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
+                    .createSocket(raw, domain, port, true);
+        }
+        tls.setSoTimeout((int) Math.max(1000, timeoutSec * 1000));
+        long tlsStart = System.nanoTime();
+        tls.startHandshake();
+        double handshakeMs = Math.round(((System.nanoTime() - tlsStart) / 1_000_000.0) * 10.0) / 10.0;
+
+        String request = "GET " + path + " HTTP/1.1\r\n"
+                + "Host: " + domain + "\r\n"
+                + "User-Agent: SNiBypass-Android-Test/2.0\r\n"
+                + "Accept: */*\r\n"
+                + "Connection: close\r\n\r\n";
+        OutputStream out = tls.getOutputStream();
+        out.write(request.getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        InputStream in = tls.getInputStream();
+        while (data.size() < 8192) {
+            try {
+                int n = in.read(buf, 0, Math.min(buf.length, 8192 - data.size()));
+                if (n < 0) {
+                    break;
+                }
+                data.write(buf, 0, n);
+            } catch (SocketTimeoutException e) {
+                break;
+            }
+        }
+        result.latencyMs = handshakeMs;
+        byte[] bytes = data.toByteArray();
+        if (bytes.length >= 5 && new String(bytes, 0, 5, StandardCharsets.US_ASCII).equals("HTTP/")) {
+            String head = new String(bytes, StandardCharsets.ISO_8859_1);
+            int eol = head.indexOf("\r\n");
+            result.httpStatus = (eol >= 0 ? head.substring(0, eol) : head).trim();
+            result.ok = true;
+        } else if (bytes.length > 0) {
+            result.httpStatus = bytes.length + " bytes (non-HTTP reply)";
+            result.ok = true;
+        } else {
+            result.error = "TLS handshake ok but empty reply (DPI reset or server closed)";
+        }
+        return tls;
+    }
+
+    private static void classifyTestException(Exception e, double timeoutSec, TestResult result) {
+        if (e instanceof Socks5.ProxyConnectException) {
+            result.error = "IP_BLOCK (" + e.getMessage() + ")";
+        } else if (e instanceof SSLException) {
+            String m = String.valueOf(e.getMessage());
+            String low = m.toLowerCase(Locale.US);
+            if (low.contains("reset") || low.contains("closed")) {
+                result.error = "DPI_RST (" + trim(m, 80) + ")";
+            } else if (low.contains("alert")) {
+                result.error = "TLS_ALERT (TTL?) " + trim(m, 70);
+            } else {
+                result.error = "TLS handshake failed: " + trim(m, 100);
+            }
+        } else if (e instanceof SocketTimeoutException) {
+            result.error = String.format(Locale.US, "DPI_DROP / timeout (%.0fs)", timeoutSec);
+        } else if (e instanceof SocketException) {
+            result.error = "DPI_RST (" + trim(String.valueOf(e.getMessage()), 80) + ")";
+        } else {
+            String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            result.error = trim(msg, 140);
+        }
+    }
+
+    private static int findFreePort() {
+        try (ServerSocket ss = new ServerSocket(0)) {
+            return ss.getLocalPort();
+        } catch (IOException e) {
+            return -1;
+        }
+    }
+
+    private static void closeQuietly(Socket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
+                // ignore
+            }
+        }
     }
 
     private static String trim(String text, int max) {

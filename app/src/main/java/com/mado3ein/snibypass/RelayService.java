@@ -26,9 +26,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Local TCP relay with smart multi-IP failover, health monitor and ClientHello
- * sharding. Pure Java sockets (no root, no VPN, no native code), event-driven
- * with blocking I/O on a small cached pool so idle CPU usage stays near zero.
+ * Dual-mode local TCP relay:
+ * 1) VPN Direct Mode (SOCKS5 from hev-socks5-tunnel -> DoH -> ciadpi / TLS Record Split + 4-stage DPI Diag)
+ * 2) Classic Relay Mode (127.0.0.1:40443 -> Hedged Failover TARGET_IPS + ClientHello Sharding)
  */
 public final class RelayService {
 
@@ -52,15 +52,8 @@ public final class RelayService {
     }
 
     private static final int BUFFER_SIZE = 65536;
-
-    /**
-     * Happy-Eyeballs style failover: if the first target has not connected
-     * within this window, start the next candidate in parallel. The first
-     * success wins and every other pending attempt is closed.
-     */
     static final long HEDGE_DELAY_MS = 250L;
 
-    /** Test seam for simulating slow/blackholed targets. */
     interface Connector {
         void connect(Socket sock, TargetPool.Target target, int timeoutMs) throws IOException;
     }
@@ -206,14 +199,19 @@ public final class RelayService {
             return t;
         });
         running = true;
-        LogBus.ok("relay listening on " + cfg.LISTEN_HOST + ":" + localPort
-                + " | method=" + cfg.METHOD + " | targets=" + pool.size());
+        String modeTag = cfg.VPN_DIRECT_MODE
+                ? ("VPN-DIRECT | engine=" + ("shard-max".equals(cfg.METHOD) && CiaDpiEngine.isActive()
+                ? "ciadpi(" + CiaDpiEngine.activeLabel() + ")" : cfg.METHOD))
+                : ("CLASSIC | method=" + cfg.METHOD + " | targets=" + pool.size());
+        LogBus.ok("relay listening on " + cfg.LISTEN_HOST + ":" + localPort + " | " + modeTag);
         acceptThread = new Thread(this::acceptLoop, "sb-accept");
         acceptThread.setDaemon(true);
         acceptThread.start();
-        healthThread = new Thread(this::healthLoop, "sb-health");
-        healthThread.setDaemon(true);
-        healthThread.start();
+        if (!cfg.VPN_DIRECT_MODE) {
+            healthThread = new Thread(this::healthLoop, "sb-health");
+            healthThread.setDaemon(true);
+            healthThread.start();
+        }
     }
 
     public void stop() {
@@ -298,7 +296,7 @@ public final class RelayService {
         }
     }
 
-    // ------------------------------------------------------------------ relay
+    // ------------------------------------------------------------------ stats
     private void bump(String key, long amount) {
         synchronized (statsLock) {
             switch (key) {
@@ -315,7 +313,12 @@ public final class RelayService {
         }
     }
 
+    // ------------------------------------------------------------------ dispatch
     private void handleClient(Socket client) {
+        if (cfg.VPN_DIRECT_MODE) {
+            handleSocksClient(client);
+            return;
+        }
         Socket upstream = null;
         String peer = "?";
         try {
@@ -366,20 +369,181 @@ public final class RelayService {
         } catch (RuntimeException e) {
             LogBus.warn("connection handler error: " + e);
         } finally {
+            sockets.remove(client);
             closeQuietly(client);
             if (upstream != null) {
+                sockets.remove(upstream);
                 closeQuietly(upstream);
             }
         }
     }
 
-    /**
-     * Connect to the first candidate; if it is still pending after
-     * {@link #HEDGE_DELAY_MS} (or failed immediately), launch the next one in
-     * parallel. The first successful attempt wins and all losers are closed.
-     * Only genuine connect failures call {@code pool.markFail}; cancelled
-     * losers never poison the pool.
-     */
+    // ------------------------------------------------------------------ VPN Direct SOCKS5 + Diag
+    private void handleSocksClient(Socket client) {
+        Socket upstream = null;
+        try {
+            bump("connections", 1);
+            client.setTcpNoDelay(true);
+            client.setKeepAlive(true);
+            client.setSoTimeout(5000);
+            Socks5.Request req = Socks5.readRequest(client);
+            client.setSoTimeout(0);
+            if (req == null) {
+                return;
+            }
+
+            // Stage 1: Anti-poisoning DoH resolution
+            String destIp = req.isDomain ? DpiDiag.resolveCached(req.host, 4.0) : req.host;
+            if (destIp == null) {
+                bump("failed_conns", 1);
+                Socks5.sendReply(client, 0x04);
+                return;
+            }
+            if (!req.isDomain && DpiDiag.isLikelyPoisonedIp(destIp)) {
+                LogBus.warn("[DIAG:DNS_POISON] direct IP looks poisoned: " + req.label());
+            }
+
+            String method = cfg.METHOD.toLowerCase(Locale.US);
+            int ciadpiPort = CiaDpiEngine.activePort();
+            boolean useCiaDpi = "shard-max".equals(method) && ciadpiPort > 0;
+            int timeoutMs = (int) Math.max(1500, cfg.CONNECT_TIMEOUT * 1000.0);
+
+            // Stage 2: TCP connect (either via local ciadpi or direct)
+            long t0 = System.nanoTime();
+            try {
+                if (useCiaDpi) {
+                    upstream = Socks5.connectViaSocks5("127.0.0.1", ciadpiPort, destIp, req.port, timeoutMs);
+                    sockets.add(upstream);
+                } else {
+                    upstream = new Socket();
+                    sockets.add(upstream);
+                    upstream.setTcpNoDelay(true);
+                    upstream.setKeepAlive(true);
+                    upstream.connect(new InetSocketAddress(destIp, req.port), timeoutMs);
+                }
+            } catch (IOException e) {
+                double ms = (System.nanoTime() - t0) / 1_000_000.0;
+                DpiDiag.logConnectError(req.host + " (" + destIp + ":" + req.port + ")", e, ms);
+                bump("failed_conns", 1);
+                Socks5.sendReply(client, e instanceof java.net.ConnectException ? 0x05 : 0x04);
+                return;
+            }
+
+            Socks5.sendReply(client, 0x00);
+            sockets.add(client);
+            bump("active", 1);
+            try {
+                boolean expectTls = (req.port == 443 || req.port == 8443);
+                relayDirectWithDiag(client, upstream, req.host, destIp + ":" + req.port, expectTls, useCiaDpi);
+            } finally {
+                sockets.remove(client);
+                sockets.remove(upstream);
+                bump("active", -1);
+                closeQuietly(client);
+                closeQuietly(upstream);
+            }
+        } catch (IOException | RuntimeException e) {
+            LogBus.debug("socks handler: " + e.getMessage());
+        } finally {
+            sockets.remove(client);
+            closeQuietly(client);
+            if (upstream != null) {
+                sockets.remove(upstream);
+                closeQuietly(upstream);
+            }
+        }
+    }
+
+    private void relayDirectWithDiag(Socket client, Socket upstream, String reqHost,
+                                     String dest, boolean expectTls, boolean viaCiaDpi) {
+        final AtomicBoolean aborted = new AtomicBoolean(false);
+        final String method = cfg.METHOD.toLowerCase(Locale.US);
+        final Runnable closeBoth = () -> {
+            closeQuietly(client);
+            closeQuietly(upstream);
+        };
+        ExecutorService exec = workers;
+        if (exec == null) {
+            return;
+        }
+
+        if (!expectTls) {
+            Future<?> down = exec.submit(() -> pump(upstream, client, false, aborted, closeBoth));
+            Future<?> up = exec.submit(() -> pump(client, upstream, true, aborted, closeBoth));
+            await(up);
+            await(down);
+            return;
+        }
+
+        // Stage 3: Read ClientHello and apply selected DPI engine
+        Tls.HelloInfo info = null;
+        String engineTag;
+        try {
+            byte[] initial = readInitialClient(client);
+            if (initial.length == 0) {
+                return;
+            }
+            info = Tls.parseClientHello(initial);
+            if (info != null && viaCiaDpi) {
+                // Hand full ClientHello to ciadpi so it applies Fake SNI / TTL / OOB / TLSRec on the wire
+                upstream.getOutputStream().write(initial);
+                upstream.getOutputStream().flush();
+                bump("sharded_conns", 1);
+                bump("shard_chunks", 1);
+                bump("bytes_up", initial.length);
+                engineTag = "ciadpi:" + CiaDpiEngine.activeLabel();
+            } else if (info != null && !"off".equals(method)) {
+                int chunks = Shard.sendSmartSniSplit(upstream, initial, info, cfg);
+                bump("sharded_conns", 1);
+                bump("shard_chunks", chunks);
+                bump("bytes_up", initial.length);
+                engineTag = (cfg.TLS_RECORD_SPLIT ? "tlsrec+shard(" : "shard(") + chunks + ")";
+            } else {
+                upstream.getOutputStream().write(initial);
+                upstream.getOutputStream().flush();
+                bump("bytes_up", initial.length);
+                engineTag = "off";
+            }
+        } catch (IOException e) {
+            LogBus.warn("[DIAG:SEND_FAIL] " + reqHost + " -> " + e.getMessage());
+            closeBoth.run();
+            return;
+        }
+
+        // Stage 4: Inspect first response bytes to detect DPI RST / Blackhole / Fake-TTL Alert / ServerHello
+        if (info != null) {
+            byte[] firstBuf = new byte[4096];
+            long tHello = System.nanoTime();
+            try {
+                upstream.setSoTimeout(4500);
+                int n = upstream.getInputStream().read(firstBuf);
+                upstream.setSoTimeout(0);
+                double tlsMs = (System.nanoTime() - tHello) / 1_000_000.0;
+                String sni = (info.sni != null && !info.sni.isEmpty()) ? info.sni : reqHost;
+                DpiDiag.logFirstTlsResponse(sni, dest, engineTag, firstBuf, n, null, tlsMs);
+                if (n <= 0) {
+                    closeBoth.run();
+                    return;
+                }
+                client.getOutputStream().write(firstBuf, 0, n);
+                client.getOutputStream().flush();
+                bump("bytes_down", n);
+            } catch (IOException e) {
+                double tlsMs = (System.nanoTime() - tHello) / 1_000_000.0;
+                String sni = (info.sni != null && !info.sni.isEmpty()) ? info.sni : reqHost;
+                DpiDiag.logFirstTlsResponse(sni, dest, engineTag, firstBuf, -1, e, tlsMs);
+                closeBoth.run();
+                return;
+            }
+        }
+
+        Future<?> down = exec.submit(() -> pump(upstream, client, false, aborted, closeBoth));
+        Future<?> up = exec.submit(() -> pump(client, upstream, true, aborted, closeBoth));
+        await(up);
+        await(down);
+    }
+
+    // ------------------------------------------------------------------ classic hedged failover
     private ConnectOutcome connectHedged(List<TargetPool.Target> targets) {
         ExecutorService exec = workers;
         if (targets == null || targets.isEmpty() || exec == null) {
@@ -540,7 +704,6 @@ public final class RelayService {
             return;
         }
 
-        // shard / shard-max: consume the first TLS flight, fragment its ClientHello.
         try {
             byte[] initial = readInitialClient(client);
             if (initial.length > 0 && !aborted.get()) {
@@ -683,7 +846,6 @@ public final class RelayService {
         return out.toByteArray();
     }
 
-    // ------------------------------------------------------------------ health
     private void healthLoop() {
         try {
             List<TargetPool.Row> rows = pool.probeAll(cfg.PROBE_TIMEOUT, 12, false);
@@ -718,7 +880,6 @@ public final class RelayService {
         }
     }
 
-    // ------------------------------------------------------------------ reporting
     public Snapshot snapshot() {
         Snapshot s = new Snapshot();
         synchronized (statsLock) {

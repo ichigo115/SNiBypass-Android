@@ -25,8 +25,8 @@ import java.util.Map;
 public class Config {
 
     public static final String APP_NAME = "SNiBypass";
-    public static final String EDITION = "Android";
-    public static final String VERSION = "1.1.0";
+    public static final String EDITION = "Android MaxPower";
+    public static final String VERSION = "2.0.0";
     public static final String AUTHOR = "@DevMado3ein";
     public static final String AUTHOR_URL = "https://t.me/DevMado3ein";
     public static final String CREATOR = "@iMoh4mm4d";
@@ -128,6 +128,14 @@ public class Config {
     public boolean UNICODE_UI = true;
     public boolean KEEP_CPU_AWAKE = true;
 
+    // MaxPower v2 extensions (defaults preserve backward compatibility for JVM tests)
+    public boolean VPN_DIRECT_MODE = false;
+    public int CIADPI_PORT = 40444;
+    public String CIADPI_PRESET = "auto-iran";
+    public String CIADPI_ARGS = "";
+    public String FAKE_SNI = "aparat.com";
+    public boolean TLS_RECORD_SPLIT = true;
+
     private transient File path;
 
     public Config() {
@@ -216,6 +224,13 @@ public class Config {
         QUIET = bool(o, "QUIET", QUIET);
         UNICODE_UI = bool(o, "UNICODE_UI", UNICODE_UI);
         KEEP_CPU_AWAKE = bool(o, "KEEP_CPU_AWAKE", KEEP_CPU_AWAKE);
+
+        VPN_DIRECT_MODE = bool(o, "VPN_DIRECT_MODE", VPN_DIRECT_MODE);
+        CIADPI_PORT = integer(o, "CIADPI_PORT", CIADPI_PORT);
+        CIADPI_PRESET = str(o, "CIADPI_PRESET", CIADPI_PRESET);
+        CIADPI_ARGS = str(o, "CIADPI_ARGS", CIADPI_ARGS);
+        FAKE_SNI = str(o, "FAKE_SNI", FAKE_SNI);
+        TLS_RECORD_SPLIT = bool(o, "TLS_RECORD_SPLIT", TLS_RECORD_SPLIT);
     }
 
     public JSONObject toJson() {
@@ -252,6 +267,13 @@ public class Config {
             o.put("QUIET", QUIET);
             o.put("UNICODE_UI", UNICODE_UI);
             o.put("KEEP_CPU_AWAKE", KEEP_CPU_AWAKE);
+
+            o.put("VPN_DIRECT_MODE", VPN_DIRECT_MODE);
+            o.put("CIADPI_PORT", CIADPI_PORT);
+            o.put("CIADPI_PRESET", CIADPI_PRESET);
+            o.put("CIADPI_ARGS", CIADPI_ARGS);
+            o.put("FAKE_SNI", FAKE_SNI);
+            o.put("TLS_RECORD_SPLIT", TLS_RECORD_SPLIT);
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
@@ -288,7 +310,6 @@ public class Config {
             return;
         }
         if (!tmp.renameTo(file)) {
-            // Windows/odd filesystems do not replace on rename.
             //noinspection ResultOfMethodCallIgnored
             file.delete();
             if (!tmp.renameTo(file)) {
@@ -302,6 +323,10 @@ public class Config {
         LISTEN_HOST = blank(LISTEN_HOST) ? "127.0.0.1" : LISTEN_HOST.trim();
         LISTEN_PORT = clamp(LISTEN_PORT, 0, 65535);
         TARGET_PORT = clamp(TARGET_PORT, 1, 65535);
+        CIADPI_PORT = clamp(CIADPI_PORT, 1024, 65535);
+        CIADPI_PRESET = blank(CIADPI_PRESET) ? "auto-iran" : CIADPI_PRESET.trim();
+        CIADPI_ARGS = CIADPI_ARGS == null ? "" : CIADPI_ARGS.trim();
+        FAKE_SNI = blank(FAKE_SNI) ? "aparat.com" : FAKE_SNI.trim();
 
         List<String> targets = new ArrayList<>();
         for (String item : TARGET_IPS == null ? new ArrayList<String>() : TARGET_IPS) {
@@ -419,7 +444,6 @@ public class Config {
         return diffs;
     }
 
-    /** Applies the tuned profile without touching method, targets, port or sources. */
     public List<String> applyOptimal() {
         List<String> changed = new ArrayList<>();
         for (Map.Entry<String, Object> e : OPTIMAL_SETTINGS.entrySet()) {
@@ -490,7 +514,6 @@ public class Config {
         return a == null ? b == null : a.equals(b);
     }
 
-    // ------------------------------------------------------------------ static helpers
     private static boolean blank(String s) {
         return s == null || s.trim().isEmpty();
     }
@@ -588,7 +611,6 @@ public class Config {
                     }
                     if (pick != null) {
                         String entry = pick.trim();
-                        // Object form may carry the port next to the host, e.g. {"ip":"1.2.3.4","port":8443}.
                         if (!entry.isEmpty() && !entry.contains(":") && obj.has("port") && !obj.isNull("port")) {
                             int p = toInt(obj.opt("port"), 0);
                             if (p >= 1 && p <= 65535) {
@@ -613,7 +635,6 @@ public class Config {
         return out;
     }
 
-    /** Returns canonical "ip:port" for an IPv4 endpoint, or null. */
     public static String normEndpoint(String value, int defaultPort) {
         if (value == null) {
             return null;
@@ -661,7 +682,6 @@ public class Config {
         return host + ":" + port;
     }
 
-    /** Parses a strict dotted-quad IPv4 into an unsigned 32-bit long, or null. */
     public static Long parseIpv4(String host) {
         if (host == null) {
             return null;

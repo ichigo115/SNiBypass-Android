@@ -10,27 +10,13 @@ import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * Rootless ClientHello sharding. The real ClientHello is written as many tiny
- * TCP segments (TCP_NODELAY) up to the end of the SNI, with a short jittered
- * delay between them; the remaining bytes are sent untouched. The bytes on
- * the wire always concatenate back to the exact original ClientHello.
+ * Rootless ClientHello sharding + TLS Record Splitting.
+ * Existing buildSegments/plan/sendSharded remain 100% byte-exact for unit tests;
+ * sendSmartSniSplit adds RFC-compliant TLS Record Splitting right inside the SNI
+ * plus SNI-focused TCP segmentation for maximum Java-layer DPI resistance.
  */
 public final class Shard {
 
-    /**
-     * Wall-clock ceiling for the pacing delays of one ClientHello. Without a
-     * ceiling, shard-max on a real (large) ClientHello with the SNI near the
-     * end produces 500-900 one-byte segments x 4-15 ms = many seconds, which
-     * makes clients time out. The budget only scales delays down when the
-     * full jittered plan would exceed it; small hellos keep the exact profile.
-     *
-     * Kept deliberately short: every new TLS connection waits for this
-     * pacing before the ClientHello leaves the relay, and even 0.6-1.4 s per
-     * connection made apps feel like they were connecting late. Large modern
-     * hellos are still split into 1-2 byte TCP segments; only the gaps shrink.
-     * shard-max keeps a 0.15 s ceiling and the default shard a 0.1 s ceiling
-     * so a tunnel comes up without a perceptible pause.
-     */
     public static final double SHARD_BUDGET_MS = 100.0;
     public static final double SHARD_MAX_BUDGET_MS = 150.0;
 
@@ -74,8 +60,6 @@ public final class Shard {
                 size = remaining;
             } else {
                 size = cmin + rand.nextInt(cmax - cmin + 1);
-                // Avoid leaving a tiny tail (< cmin) after this fragment when the
-                // same cut can be split cleanly into two in-range fragments.
                 if (remaining - size < cmin) {
                     int alt = remaining - cmin;
                     if (alt >= cmin && alt <= cmax) {
@@ -87,7 +71,6 @@ public final class Shard {
             byte[] chunk = new byte[end - offset];
             System.arraycopy(payload, offset, chunk, 0, chunk.length);
             offset += chunk.length;
-            // Delay only when another segment follows, so the last write is prompt.
             double delay = offset < payload.length ? dmin + rand.nextDouble() * (dmax - dmin) : 0.0;
             out.add(new Segment(chunk, delay));
         }
@@ -99,18 +82,11 @@ public final class Shard {
         return out;
     }
 
-    /** Total pacing budget (ms) for a method. */
     public static double budgetFor(String method) {
         String m = method == null ? "" : method.toLowerCase(Locale.US);
         return "shard-max".equals(m) ? SHARD_MAX_BUDGET_MS : SHARD_BUDGET_MS;
     }
 
-    /**
-     * Scales the planned delays down proportionally when their sum exceeds
-     * {@code budgetMs}; the chunk bytes (and the 1-2 byte shard-max sizes) are
-     * never changed. When the plan already fits, the segments are returned
-     * with their original jittered delays.
-     */
     public static List<Segment> fitBudget(List<Segment> segments, double budgetMs) {
         if (segments == null || segments.isEmpty()) {
             return segments;
@@ -137,7 +113,6 @@ public final class Shard {
         return out;
     }
 
-    /** Builds the shard plan for a method, including the total-time budget. */
     public static List<Segment> plan(byte[] payload, Tls.HelloInfo info, Config cfg,
                                      String method, Random rng) {
         String m = (method == null ? cfg.METHOD : method).toLowerCase(Locale.US);
@@ -168,10 +143,6 @@ public final class Shard {
             out.write(seg.data);
             out.flush();
             if (seg.delayMs > 0) {
-                // Hard wall-clock cap: sleep() can overshoot on phones, so a
-                // request is never allowed to stretch past the budget. Once
-                // the budget is spent the remaining pieces still go out as
-                // separate writes (TCP_NODELAY) but without further pauses.
                 long remainingNs = budgetNs - (System.nanoTime() - startedNs);
                 if (remainingNs <= 0) {
                     continue;
@@ -182,7 +153,122 @@ public final class Shard {
         return segments.size();
     }
 
-    /** Sub-millisecond friendly sleep used between fragments. */
+    /**
+     * Splits a single TLS Handshake record (0x16) into TWO valid TLS Handshake records
+     * right in the middle of the SNI hostname, so DPI engines that reassemble TCP streams
+     * still see a 5-byte TLS record header interrupting the SNI bytes.
+     */
+    public static byte[] splitTlsRecord(byte[] payload, Tls.HelloInfo info) {
+        if (payload == null || payload.length < 16 || info == null) {
+            return payload;
+        }
+        if ((payload[0] & 0xFF) != 0x16) {
+            return payload;
+        }
+        int recLen = ((payload[3] & 0xFF) << 8) | (payload[4] & 0xFF);
+        if (recLen <= 10 || 5 + recLen > payload.length) {
+            return payload;
+        }
+        int sniLen = info.sni == null ? 0 : info.sni.length();
+        int sniStart = Math.max(6, info.sniEnd - sniLen);
+        int splitAt = sniStart + Math.max(1, sniLen / 2);
+        if (splitAt <= 5 || splitAt >= 5 + recLen) {
+            splitAt = Math.min(5 + recLen - 1, Math.max(6, info.sniEnd - 1));
+        }
+        if (splitAt <= 5 || splitAt >= 5 + recLen) {
+            return payload;
+        }
+
+        int len1 = splitAt - 5;
+        int len2 = recLen - len1;
+        int trailing = payload.length - (5 + recLen);
+
+        byte[] out = new byte[payload.length + 5];
+        // Record 1 header + body
+        out[0] = payload[0];
+        out[1] = payload[1];
+        out[2] = payload[2];
+        out[3] = (byte) ((len1 >> 8) & 0xFF);
+        out[4] = (byte) (len1 & 0xFF);
+        System.arraycopy(payload, 5, out, 5, len1);
+
+        // Record 2 header + body
+        int p2 = 5 + len1;
+        out[p2] = payload[0];
+        out[p2 + 1] = payload[1];
+        out[p2 + 2] = payload[2];
+        out[p2 + 3] = (byte) ((len2 >> 8) & 0xFF);
+        out[p2 + 4] = (byte) (len2 & 0xFF);
+        System.arraycopy(payload, splitAt, out, p2 + 5, len2);
+
+        if (trailing > 0) {
+            System.arraycopy(payload, 5 + recLen, out, p2 + 5 + len2, trailing);
+        }
+        return out;
+    }
+
+    /**
+     * High-power Java DPI bypass: splits the TLS record across the SNI, sends the prefix
+     * quickly, then focuses tight 1-3 byte TCP shards with real delays strictly across
+     * the SNI zone so large post-quantum ClientHellos never exhaust the pacing budget early.
+     */
+    public static int sendSmartSniSplit(Socket upstream, byte[] payload, Tls.HelloInfo info,
+                                        Config cfg) throws IOException {
+        OutputStream out = upstream.getOutputStream();
+        if (info == null) {
+            out.write(payload);
+            out.flush();
+            return 1;
+        }
+        try {
+            upstream.setTcpNoDelay(true);
+        } catch (IOException ignored) {
+            // best effort
+        }
+
+        byte[] wire = cfg.TLS_RECORD_SPLIT ? splitTlsRecord(payload, info) : payload;
+        int extra = wire.length - payload.length;
+        int sniLen = info.sni == null ? 0 : info.sni.length();
+        int zoneStart = Math.max(0, info.sniEnd - sniLen - 2);
+        int zoneEnd = Math.min(wire.length, info.sniEnd + extra + 4);
+
+        int chunks = 0;
+        Random rng = ThreadLocalRandom.current();
+
+        // 1. Send everything before SNI quickly in 1-2 writes (preserves budget for SNI!)
+        if (zoneStart > 0) {
+            out.write(wire, 0, zoneStart);
+            out.flush();
+            chunks++;
+            sleepMs(2.0 + rng.nextDouble() * 3.0);
+        }
+
+        // 2. Fragment the SNI zone (+ injected TLS record header) into 1-3 byte TCP segments
+        int pos = zoneStart;
+        long startedNs = System.nanoTime();
+        long budgetNs = (long) (140.0 * 1_000_000.0);
+        while (pos < zoneEnd) {
+            int step = Math.min(zoneEnd - pos, 1 + rng.nextInt(3));
+            out.write(wire, pos, step);
+            out.flush();
+            pos += step;
+            chunks++;
+            long remNs = budgetNs - (System.nanoTime() - startedNs);
+            if (pos < wire.length && remNs > 0) {
+                double d = 3.0 + rng.nextDouble() * 5.0;
+                sleepMs(Math.min(d, remNs / 1_000_000.0));
+            }
+        }
+
+        // 3. Send trailing extensions immediately
+        if (pos < wire.length) {
+            out.write(wire, pos, wire.length - pos);
+            out.flush();
+            chunks++;
+        }
+        return chunks;
+    }
+
     public static void sleepMs(double delayMs) {
         if (delayMs <= 0) {
             return;
