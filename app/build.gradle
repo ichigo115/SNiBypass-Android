@@ -17,14 +17,11 @@ android {
         applicationId "com.mado3ein.snibypass"
         minSdk 24
         targetSdk 34
-        // Build number bumped so launchers drop their cached old icon; the
-        // 1.0.1: fresh launcher resource names ("ic_launcher_s") + new version so
-        // package managers / file managers cannot reuse a cached old icon.
-        // 1.0.2: shard-max pacing ceiling cut to 250 ms so tunnels come up fast.
-        // 1.1.0: fresh launcher resources ("ic_launcher_n", network mesh icon),
-        // bundled Inter + JetBrains Mono fonts, About banner and support card.
-        versionCode 6
-        versionName "1.1.0"
+        versionCode 7
+        versionName "2.0.0"
+        ndk {
+            abiFilters "arm64-v8a", "armeabi-v7a"
+        }
     }
 
     signingConfigs {
@@ -47,9 +44,6 @@ android {
         release {
             minifyEnabled false
             shrinkResources false
-            // Signed with the private release key from keystore.properties
-            // (never the debug key). Falls back to the debug key only when no
-            // keystore is configured, so a fresh source checkout still builds.
             signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
         }
     }
@@ -65,6 +59,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Required so libciadpi.so is extracted to nativeLibraryDir with execute permissions on Android 10-15.
+            useLegacyPackaging = true
+        }
         resources {
             excludes += ["META-INF/*.kotlin_module", "META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*"]
         }
@@ -72,8 +70,7 @@ android {
 }
 
 if (!hasReleaseKeystore) {
-    logger.warn("keystore.properties not found: release builds fall back to the DEBUG key. " +
-            "Create a release keystore before distributing or uploading to Google Play (see README).")
+    logger.warn("keystore.properties not found: release builds fall back to the DEBUG key.")
 }
 
 dependencies {
