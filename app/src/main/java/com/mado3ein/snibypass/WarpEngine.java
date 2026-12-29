@@ -14,7 +14,7 @@ import java.util.Locale;
 
 /**
  * Process manager for the native Cloudflare WARP (libwarp.so / warp-plus) binary.
- * Runs on 127.0.0.1:40445 for IP-blocked & sanctioned domains (Instagram, Gemini, Telegram, etc.).
+ * Runs on 127.0.0.1:40445 for IP-blocked & sanctioned domains/IPs.
  */
 public final class WarpEngine {
 
@@ -41,8 +41,14 @@ public final class WarpEngine {
             "twimg.com"
     );
 
+    private static final List<String> WARP_IP_PREFIXES = Arrays.asList(
+            "149.154.",
+            "91.108."
+    );
+
     private static final Object LOCK = new Object();
     private static Process activeProcess;
+    private static volatile boolean warpReady = false;
 
     private WarpEngine() {
     }
@@ -52,6 +58,11 @@ public final class WarpEngine {
             return false;
         }
         String h = host.toLowerCase(Locale.US).trim();
+        for (String prefix : WARP_IP_PREFIXES) {
+            if (h.startsWith(prefix)) {
+                return true;
+            }
+        }
         for (String d : WARP_DOMAINS) {
             if (h.equals(d) || h.endsWith("." + d)) {
                 return true;
@@ -75,7 +86,7 @@ public final class WarpEngine {
     }
 
     public static int activePort() {
-        return isActive() ? WARP_PORT : -1;
+        return (isActive() && warpReady) ? WARP_PORT : -1;
     }
     public static boolean start(String nativeLibDir, File filesDir) {
         stop();
@@ -95,6 +106,8 @@ public final class WarpEngine {
 
         List<String> cmd = new ArrayList<>();
         cmd.add(bin.getAbsolutePath());
+        cmd.add("-4");
+        cmd.add("-v");
         cmd.add("-b");
         cmd.add("127.0.0.1:" + WARP_PORT);
         cmd.add("--cache-dir");
@@ -108,9 +121,10 @@ public final class WarpEngine {
             pb.environment().put("XDG_CACHE_HOME", cacheDir.getAbsolutePath());
             pb.environment().put("TMPDIR", cacheDir.getAbsolutePath());
             pb.redirectErrorStream(true);
-            Process proc = pb.start();
+            final Process proc = pb.start();
             synchronized (LOCK) {
                 activeProcess = proc;
+                warpReady = false;
             }
 
             Thread reader = new Thread(() -> {
@@ -128,24 +142,52 @@ public final class WarpEngine {
             }, "sb-warp-io");
             reader.setDaemon(true);
             reader.start();
-            // Wait up to 4s for WARP SOCKS5 to bind
-            long deadline = System.currentTimeMillis() + 4000L;
-            while (System.currentTimeMillis() < deadline && isActive()) {
-                try (Socket probe = new Socket()) {
-                    probe.connect(new InetSocketAddress("127.0.0.1", WARP_PORT), 200);
-                    LogBus.ok("WARP active on 127.0.0.1:" + WARP_PORT + " (Split Routing ready)");
-                    return true;
-                } catch (IOException e) {
-                    try {
-                        Thread.sleep(150);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        break;
+            Thread probeThread = new Thread(() -> {
+                while (true) {
+                    synchronized (LOCK) {
+                        if (activeProcess != proc) {
+                            return;
+                        }
+                    }
+                    if (!isActive()) {
+                        return;
+                    }
+                    try (Socket probe = new Socket()) {
+                        probe.connect(new InetSocketAddress("127.0.0.1", WARP_PORT), 300);
+                        synchronized (LOCK) {
+                            if (activeProcess == proc) {
+                                warpReady = true;
+                            }
+                        }
+                        LogBus.ok("WARP READY on 127.0.0.1:" + WARP_PORT + " (Split Routing active)");
+                        return;
+                    } catch (IOException e) {
+                        try {
+                            Thread.sleep(500);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
                     }
                 }
+            }, "sb-warp-probe");
+            probeThread.setDaemon(true);
+            probeThread.start();
+
+            long deadline = System.currentTimeMillis() + 3000L;
+            while (System.currentTimeMillis() < deadline && isActive() && !warpReady) {
+                try {
+                    Thread.sleep(150);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (warpReady) {
+                return true;
             }
             if (isActive()) {
-                LogBus.info("WARP starting in background on 127.0.0.1:" + WARP_PORT);
+                LogBus.info("WARP scanning in background (fallback to ciadpi until ready)");
                 return true;
             } else {
                 int code = -1;
@@ -162,6 +204,7 @@ public final class WarpEngine {
     }
 
     public static void stop() {
+        warpReady = false;
         Process p;
         synchronized (LOCK) {
             p = activeProcess;
