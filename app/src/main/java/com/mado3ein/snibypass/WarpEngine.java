@@ -207,7 +207,7 @@ public final class WarpEngine {
     }
 
     private static ProcessBuilder buildProcess(List<String> cmd, File cacheDir) {
-        } catch (IOException | I    private static ProcessBuilder buildProcess(List<String> cmd, File cacheDir) {
+
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(cacheDir);
         pb.environment().put("HOME", cacheDir.getAbsolutePath());
