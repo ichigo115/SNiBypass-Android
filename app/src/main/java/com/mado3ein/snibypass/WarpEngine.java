@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Process manager for Cloudflare WARP MASQUE (usque / libwarp.so) over HTTP/2 TCP:443.
+ * Process manager for Cloudflare WARP MASQUE (usque / libwarp.so) over QUIC.
  * Runs on 127.0.0.1:40445 for IP-blocked & sanctioned domains/IPs.
  */
 public final class WarpEngine {
@@ -122,12 +122,11 @@ public final class WarpEngine {
             cmd.add(bin.getAbsolutePath());
             cmd.add("-c");
             cmd.add(configFile.getAbsolutePath());
-            cmd.add("socks");
+            cmd.add("l4-socks");
             cmd.add("-b");
             cmd.add("127.0.0.1");
             cmd.add("-p");
             cmd.add(String.valueOf(WARP_PORT));
-            cmd.add("--http2");
             cmd.add("-s");
             cmd.add("aparat.com");
             cmd.add("-d");
@@ -160,7 +159,7 @@ public final class WarpEngine {
         boot.setDaemon(true);
         boot.start();
 
-        LogBus.info("WARP MASQUE connecting in background (HTTP/2 TCP:443)");
+        LogBus.info("WARP MASQUE connecting in background (QUIC)");
         return true;
     }
 
@@ -198,18 +197,8 @@ public final class WarpEngine {
                 LogBus.ok("[WARP] MASQUE account registered");
                 return true;
             }
-                        LogBus.error("WARP register failed (exitCode=" + rc + ")");
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            LogBus.error("WARP register error: " + e.getMessage());
-        }
-        return false;
-    }
-
-    private static ProcessBuilder buildProcess(List<String> cmd, File cacheDir) {
-
+            LogBus.error("WARP register failed (exitCode=" + rc + ")");
+        } catch (IOException | I    private static ProcessBuilder buildProcess(List<String> cmd, File cacheDir) {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(cacheDir);
         pb.environment().put("HOME", cacheDir.getAbsolutePath());
@@ -255,7 +244,7 @@ public final class WarpEngine {
                             warpReady = true;
                         }
                     }
-                    LogBus.ok("WARP MASQUE READY on 127.0.0.1:" + WARP_PORT + " (HTTP/2 TCP:443)");
+                    LogBus.ok("WARP MASQUE READY on 127.0.0.1:" + WARP_PORT + " (QUIC)");
                     return;
                 } catch (IOException e) {
                     try {
