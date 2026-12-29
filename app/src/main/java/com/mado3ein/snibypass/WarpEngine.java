@@ -127,8 +127,7 @@ public final class WarpEngine {
             cmd.add("127.0.0.1");
             cmd.add("-p");
             cmd.add(String.valueOf(WARP_PORT));
-            cmd.add("-s");
-            cmd.add("aparat.com");
+            
             cmd.add("-d");
             cmd.add("1.1.1.1");
 
