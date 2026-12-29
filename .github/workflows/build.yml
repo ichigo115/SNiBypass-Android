@@ -104,6 +104,42 @@ jobs:
           cd ..
           rm -rf _build_byedpi
           ls -lh app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
+      - name: Build WARP-Plus (warp-plus native engine -> libwarp.so)
+        run: |
+          set -euo pipefail
+          rm -rf _build_warp
+          git clone --depth 1 https://github.com/bepass-org/warp-plus.git _build_warp
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cd _build_warp
+
+          TARGET="./cmd/warp-plus"
+          if [ ! -d "cmd/warp-plus" ]; then
+            TARGET="."
+          fi
+
+          echo "Compiling warp-plus for arm64-v8a..."
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
+            CC="$TOOLCHAIN/aarch64-linux-android24-clang" \
+            CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
+            go build -trimpath -ldflags="-s -w" \
+            -o ../app/src/main/jniLibs/arm64-v8a/libwarp.so "$TARGET"
+
+          echo "Compiling warp-plus for armeabi-v7a..."
+          CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 \
+            CC="$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
+            CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
+            go build -trimpath -ldflags="-s -w" \
+            -o ../app/src/main/jniLibs/armeabi-v7a/libwarp.so "$TARGET"
+
+          cd ..
+          rm -rf _build_warp
+          ls -lh app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+
 
       - name: Make gradlew executable
         run: chmod +x gradlew
