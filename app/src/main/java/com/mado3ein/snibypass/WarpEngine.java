@@ -98,7 +98,7 @@ public final class WarpEngine {
         cmd.add(bin.getAbsolutePath());
         cmd.add("-b");
         cmd.add("127.0.0.1:" + WARP_PORT);
-        cmd.add("-c");
+        cmd.add("--cache-dir");
         cmd.add(cacheDir.getAbsolutePath());
         cmd.add("--scan");
 
