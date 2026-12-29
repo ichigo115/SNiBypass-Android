@@ -77,7 +77,6 @@ public final class WarpEngine {
     public static int activePort() {
         return isActive() ? WARP_PORT : -1;
     }
-
     public static boolean start(String nativeLibDir, File filesDir) {
         stop();
         if (nativeLibDir == null || nativeLibDir.trim().isEmpty()) {
@@ -104,6 +103,10 @@ public final class WarpEngine {
 
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.directory(cacheDir);
+            pb.environment().put("HOME", cacheDir.getAbsolutePath());
+            pb.environment().put("XDG_CACHE_HOME", cacheDir.getAbsolutePath());
+            pb.environment().put("TMPDIR", cacheDir.getAbsolutePath());
             pb.redirectErrorStream(true);
             Process proc = pb.start();
             synchronized (LOCK) {
@@ -117,7 +120,7 @@ public final class WarpEngine {
                     while ((line = br.readLine()) != null) {
                         String trimmed = line.trim();
                         if (!trimmed.isEmpty()) {
-                            LogBus.debug("[WARP] " + trimmed);
+                            LogBus.info("[WARP] " + trimmed);
                         }
                     }
                 } catch (IOException ignored) {
@@ -125,10 +128,9 @@ public final class WarpEngine {
             }, "sb-warp-io");
             reader.setDaemon(true);
             reader.start();
-
             // Wait up to 4s for WARP SOCKS5 to bind
             long deadline = System.currentTimeMillis() + 4000L;
-                        while (System.currentTimeMillis() < deadline && isActive()) {
+            while (System.currentTimeMillis() < deadline && isActive()) {
                 try (Socket probe = new Socket()) {
                     probe.connect(new InetSocketAddress("127.0.0.1", WARP_PORT), 200);
                     LogBus.ok("WARP active on 127.0.0.1:" + WARP_PORT + " (Split Routing ready)");
@@ -145,6 +147,13 @@ public final class WarpEngine {
             if (isActive()) {
                 LogBus.info("WARP starting in background on 127.0.0.1:" + WARP_PORT);
                 return true;
+            } else {
+                int code = -1;
+                try {
+                    code = proc.exitValue();
+                } catch (IllegalThreadStateException ignored) {
+                }
+                LogBus.error("WARP exited immediately (exitCode=" + code + ")");
             }
         } catch (IOException e) {
             LogBus.error("WARP launch failed: " + e.getMessage());
@@ -167,4 +176,3 @@ public final class WarpEngine {
         }
     }
 }
-
