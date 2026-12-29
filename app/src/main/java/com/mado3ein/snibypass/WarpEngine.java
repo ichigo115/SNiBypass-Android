@@ -179,7 +179,7 @@ public final class WarpEngine {
                     checkCurrent();
                     LogBus.info("[WARP] Connecting via " + mode);
                     Process proxy = spawn(proxyCommand(bin, config, mode));
-                    Output output = new Output(proxy);
+                    Output output = new Output(proxy, false);
                     try {
                         awaitReady(proxy);
                         publishReady(true);
@@ -235,15 +235,26 @@ public final class WarpEngine {
                 LogBus.info("[WARP] Registering MASQUE account");
                 Process reg = spawn(Arrays.asList(bin.getAbsolutePath(), "--config", tmp.getAbsolutePath(),
                         "register", "--accept-tos"));
-                Output output = new Output(reg);
+                Output output = new Output(reg, true);
                 try {
                     if (!waitForExit(reg, REGISTER_TIMEOUT_MS)) {
-                        LogBus.warn("[WARP] Registration timed out");
+                        LogBus.warn("[WARP] Registration timed out (child output: " + output.registrationHint + ")");
                         return false;
                     }
                     output.thread.join(500);
                     if (output.cliError) throw new IOException("Registration CLI does not match bundled usque");
-                    if (reg.exitValue() != 0 || !validConfig(tmp)) return false;
+                    int exitCode = reg.exitValue();
+                    if (exitCode != 0) {
+                        LogBus.warn("[WARP] Registration process exited with code " + exitCode
+                                + " (child output: " + output.registrationHint + ")");
+                        return false;
+                    }
+                    if (!validConfig(tmp)) {
+                        LogBus.warn(tmp.isFile() && tmp.length() > 0
+                                ? "[WARP] Registration exited successfully but the generated config was rejected"
+                                : "[WARP] Registration exited successfully but did not write a non-empty config");
+                        return false;
+                    }
                     synchronized (LOCK) {
                         checkCurrent();
                         if (!tmp.renameTo(config)) throw new IOException("Cannot install usque config");
@@ -371,7 +382,9 @@ public final class WarpEngine {
         volatile boolean cliError;
         volatile boolean configError;
 
-        Output(Process p) {
+        volatile String registrationHint = "none captured";
+
+        Output(Process p, boolean registration) {
             thread = new Thread(() -> {
                 try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(),
                         StandardCharsets.UTF_8))) {
@@ -381,7 +394,24 @@ public final class WarpEngine {
                                 || message.contains("unknown command")) cliError = true;
                         if (message.contains("config not loaded") || message.contains("failed to get private key")
                                 || message.contains("failed to get public key")) configError = true;
-                        if (!line.trim().isEmpty()) LogBus.debug("[usque] " + line.trim());
+                        if (line.trim().isEmpty()) continue;
+                        if (registration) {
+                            // Registration output may contain credentials; keep only fixed labels.
+                            if (message.contains("no such host") || message.contains("temporary failure in name resolution")) {
+                                registrationHint = "DNS resolution error";
+                            } else if (message.contains("certificate") || message.contains("tls handshake")) {
+                                registrationHint = "TLS or certificate error";
+                            } else if (message.contains("timeout") || message.contains("deadline exceeded")) {
+                                registrationHint = "timeout reported by usque";
+                            } else if (message.contains("connection refused") || message.contains("network is unreachable")
+                                    || message.contains("connection reset")) {
+                                registrationHint = "network connection error";
+                            } else if (registrationHint.equals("none captured")) {
+                                registrationHint = "unclassified";
+                            }
+                        } else {
+                            LogBus.debug("[usque] " + line.trim());
+                        }
                     }
                 } catch (IOException ignored) {
                     // Child was stopped or closed its output.
