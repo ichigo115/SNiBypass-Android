@@ -6,6 +6,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -118,6 +119,7 @@ public final class Socks5 {
     static Socket connectViaSocks5(Socket sock, String proxyHost, int proxyPort,
                                   String destIp, int destPort, int connectMs, int readMs) throws IOException {
         boolean ok = false;
+        String stage = "local TCP connect";
         try {
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
@@ -128,6 +130,7 @@ public final class Socks5 {
             DataInputStream in = new DataInputStream(sock.getInputStream());
 
             // Greeting: VER=5, NMETHODS=1, NO_AUTH=0
+            stage = "SOCKS5 greeting";
             out.write(new byte[]{0x05, 0x01, 0x00});
             out.flush();
             int v = in.readUnsignedByte();
@@ -137,6 +140,7 @@ public final class Socks5 {
             }
 
             // CONNECT request using IPv4 if valid, otherwise DOMAIN
+            stage = "SOCKS5 CONNECT";
             Long ipv4 = Config.parseIpv4(destIp);
             if (ipv4 != null) {
                 byte[] req = new byte[]{
@@ -192,6 +196,10 @@ public final class Socks5 {
             sock.setSoTimeout(0);
             ok = true;
             return sock;
+        } catch (SocketTimeoutException e) {
+            SocketTimeoutException tagged = new SocketTimeoutException(stage + " timed out");
+            tagged.initCause(e);
+            throw tagged;
         } finally {
             if (!ok) {
                 try {

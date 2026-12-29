@@ -12,6 +12,7 @@ import java.io.Reader;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -353,7 +354,14 @@ public final class WarpEngine {
                         params.setEndpointIdentificationAlgorithm("HTTPS");
                         tls.setSSLParameters(params);
                         tls.setSoTimeout(Math.min(timeoutMs, 4000));
-                        tls.startHandshake();
+                        try {
+                            tls.startHandshake();
+                        } catch (SocketTimeoutException e) {
+                            SocketTimeoutException tagged = new SocketTimeoutException(
+                                    "TLS handshake through WARP timed out");
+                            tagged.initCause(e);
+                            throw tagged;
+                        }
                     }
                 } finally {
                     synchronized (LOCK) {
