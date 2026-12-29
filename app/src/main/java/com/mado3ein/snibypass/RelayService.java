@@ -439,7 +439,7 @@ public final class RelayService {
             sockets.add(client);
             bump("active", 1);
             try {
-                boolean expectTls = (req.port == 443 || req.port == 8443);
+                boolean expectTls = !useWarp && (req.port == 443 || req.port == 8443);
                 relayDirectWithDiag(client, upstream, req.host, destIp + ":" + req.port, expectTls, useCiaDpi);
             } finally {
                 sockets.remove(client);
