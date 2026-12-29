@@ -2,8 +2,11 @@ name: Build SNiBypass MaxPower v2 APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, masque-test ]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-apk:
@@ -46,7 +49,7 @@ jobs:
           rm -rf _build_hev
           mkdir -p _build_hev
           git clone --recursive --depth 1 https://github.com/heiher/hev-socks5-tunnel.git _build_hev/jni
-                    python3 -c '
+          python3 -c '
           import re
           p = "_build_hev/jni/src/hev-jni.c"
           s = open(p).read()
@@ -63,7 +66,7 @@ jobs:
             NDK_PROJECT_PATH=. \
             APP_BUILD_SCRIPT=jni/Android.mk \
             APP_ABI="arm64-v8a armeabi-v7a" \
-                   APP_CFLAGS="-DPKGNAME=com/mado3ein/snibypass -DCLSNAME=TProxyService" \
+            APP_CFLAGS="-DPKGNAME=com/mado3ein/snibypass -DCLSNAME=TProxyService" \
             APP_PLATFORM=android-24 \
             APP_LDFLAGS="-Wl,-z,max-page-size=16384" \
             PKGNAME=com/mado3ein/snibypass \
@@ -105,31 +108,36 @@ jobs:
           rm -rf _build_byedpi
           ls -lh app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
     
-      - name: Set up Go
+      - name: Set up Go 1.27.5
         uses: actions/setup-go@v5
         with:
-          go-version: 'stable'
+          go-version: '1.27.5'
+          cache: false
 
-      - name: Build WARP MASQUE (usque native engine -> libwarp.so)
+      - name: Build WARP MASQUE (usque v5.0.0 -> libwarp.so)
+        env:
+          GOTOOLCHAIN: local
         run: |
           set -euo pipefail
           rm -rf _build_warp
-          git clone --depth 1 https://github.com/Diniboy1123/usque.git _build_warp
+          git clone --depth 1 --branch v5.0.0 https://github.com/Diniboy1123/usque.git _build_warp
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           cd _build_warp
+          test "$(git rev-parse HEAD)" = "671805cc9fd54748ace416710c886d556fb33bd0"
+          LDFLAGS="-s -w -X github.com/Diniboy1123/usque/cmd.version=v5.0.0 -X github.com/Diniboy1123/usque/cmd.commit=$(git rev-parse HEAD)"
 
           echo "Compiling usque (MASQUE) for arm64-v8a..."
-          GOTOOLCHAIN=auto CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
             CC="$TOOLCHAIN/aarch64-linux-android24-clang" \
             CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
-            go build -trimpath -ldflags="-s -w" \
+            go build -trimpath -ldflags="$LDFLAGS" \
             -o ../app/src/main/jniLibs/arm64-v8a/libwarp.so .
 
           echo "Compiling usque (MASQUE) for armeabi-v7a..."
-          GOTOOLCHAIN=auto CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 \
+          CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 \
             CC="$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
             CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
-            go build -trimpath -ldflags="-s -w" \
+            go build -trimpath -ldflags="$LDFLAGS" \
             -o ../app/src/main/jniLibs/armeabi-v7a/libwarp.so .
 
           cd ..
@@ -144,11 +152,41 @@ jobs:
       - name: Run JVM unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
+      - name: Build and verify MASQUE test APK
+        if: github.ref == 'refs/heads/masque-test'
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleMasqueTest --no-daemon
+          apk=app/build/outputs/apk/masqueTest/app-masqueTest.apk
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          "$tools/apksigner" verify --print-certs "$apk"
+          badging=$("$tools/aapt" dump badging "$apk")
+          grep -F "package: name='com.mado3ein.snibypass.masquetest'" <<< "$badging"
+          entries=$(unzip -Z1 "$apk")
+          for abi in arm64-v8a armeabi-v7a; do
+            for lib in libhev-socks5-tunnel.so libciadpi.so libwarp.so; do
+              grep -Fx "lib/$abi/$lib" <<< "$entries"
+            done
+          done
+          mkdir -p apk-artifact
+          install -m 644 "$apk" apk-artifact/SNiBypass-MASQUE-Test.apk
+
+      - name: Upload MASQUE test APK
+        if: github.ref == 'refs/heads/masque-test'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SNiBypass-MASQUE-Test
+          path: apk-artifact/SNiBypass-MASQUE-Test.apk
+          if-no-files-found: error
+
       - name: Build Release APK
+        if: github.ref != 'refs/heads/masque-test'
         run: ./gradlew :app:assembleRelease --no-daemon
 
       - name: Upload APK artifact
+        if: github.ref != 'refs/heads/masque-test'
         uses: actions/upload-artifact@v4
         with:
           name: SNiBypass-MaxPower-v2-APK
           path: app/build/outputs/apk
+
