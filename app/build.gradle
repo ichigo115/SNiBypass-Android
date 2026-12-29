@@ -41,6 +41,13 @@ android {
         debug {
             minifyEnabled false
         }
+        masqueTest {
+            initWith debug
+            applicationIdSuffix ".masquetest"
+            versionNameSuffix "-masque-test"
+            matchingFallbacks = ["debug"]
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled false
             shrinkResources false
