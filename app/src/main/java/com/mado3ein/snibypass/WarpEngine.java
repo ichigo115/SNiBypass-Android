@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -13,7 +14,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Process manager for the native Cloudflare WARP (libwarp.so / warp-plus) binary.
+ * Process manager for Cloudflare WARP MASQUE (usque / libwarp.so) over HTTP/2 TCP:443.
  * Runs on 127.0.0.1:40445 for IP-blocked & sanctioned domains/IPs.
  */
 public final class WarpEngine {
@@ -49,6 +50,8 @@ public final class WarpEngine {
     private static final Object LOCK = new Object();
     private static Process activeProcess;
     private static volatile boolean warpReady = false;
+    private static volatile boolean stopping = false;
+    private static volatile int generation = 0;
 
     private WarpEngine() {
     }
@@ -90,120 +93,175 @@ public final class WarpEngine {
     }
     public static boolean start(String nativeLibDir, File filesDir) {
         stop();
+        stopping = false;
+        final int myGen = ++generation;
+
         if (nativeLibDir == null || nativeLibDir.trim().isEmpty()) {
             return false;
         }
-        File bin = new File(nativeLibDir, "libwarp.so");
+        final File bin = new File(nativeLibDir, "libwarp.so");
         if (!bin.isFile()) {
             LogBus.warn("libwarp.so not found — WARP split routing disabled");
             return false;
         }
 
-        File cacheDir = new File(filesDir, "warp_cache");
+        final File cacheDir = new File(filesDir, "warp_cache");
         if (!cacheDir.exists()) {
             cacheDir.mkdirs();
         }
+        final File configFile = new File(cacheDir, "usque_config.json");
 
+        Thread boot = new Thread(() -> {
+            if (!runRegisterIfNeeded(bin, cacheDir, configFile, myGen)) {
+                return;
+            }
+            if (stopping || generation != myGen) {
+                return;
+            }
+            List<String> cmd = new ArrayList<>();
+            cmd.add(bin.getAbsolutePath());
+            cmd.add("-c");
+            cmd.add(configFile.getAbsolutePath());
+            cmd.add("socks");
+            cmd.add("-b");
+            cmd.add("127.0.0.1");
+            cmd.add("-p");
+            cmd.add(String.valueOf(WARP_PORT));
+            cmd.add("--http2");
+            cmd.add("-s");
+            cmd.add("aparat.com");
+            cmd.add("-d");
+            cmd.add("1.1.1.1");
+
+            try {
+                Process proc = buildProcess(cmd, cacheDir).start();
+                synchronized (LOCK) {
+                    if (stopping || generation != myGen) {
+                        proc.destroy();
+                        return;
+                    }
+                    activeProcess = proc;
+                    warpReady = false;
+                }
+                pipeOutput(proc, "sb-warp-io");
+                startProbe(proc, myGen);
+                int code = proc.waitFor();
+                warpReady = false;
+                if (!stopping && generation == myGen) {
+                    LogBus.error("WARP MASQUE exited (exitCode=" + code + ")");
+                }
+            } catch (IOException | InterruptedException e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                LogBus.error("WARP MASQUE launch failed: " + e.getMessage());
+            }
+        }, "sb-warp-boot");
+        boot.setDaemon(true);
+        boot.start();
+
+        LogBus.info("WARP MASQUE connecting in background (HTTP/2 TCP:443)");
+        return true;
+    }
+
+    private static boolean runRegisterIfNeeded(File bin, File cacheDir, File configFile, int myGen) {
+        if (configFile.isFile() && configFile.length() > 50) {
+            return true;
+        }
+        LogBus.info("[WARP] Registering MASQUE account...");
         List<String> cmd = new ArrayList<>();
         cmd.add(bin.getAbsolutePath());
-        cmd.add("-4");
-        cmd.add("-v");
-        cmd.add("-b");
-        cmd.add("127.0.0.1:" + WARP_PORT);
-        cmd.add("--cache-dir");
-        cmd.add(cacheDir.getAbsolutePath());
-        cmd.add("--scan");
-
+        cmd.add("-c");
+        cmd.add(configFile.getAbsolutePath());
+        cmd.add("register");
+        cmd.add("--accept-tos");
         try {
-            ProcessBuilder pb = new ProcessBuilder(cmd);
-            pb.directory(cacheDir);
-            pb.environment().put("HOME", cacheDir.getAbsolutePath());
-            pb.environment().put("XDG_CACHE_HOME", cacheDir.getAbsolutePath());
-            pb.environment().put("TMPDIR", cacheDir.getAbsolutePath());
-            pb.redirectErrorStream(true);
-            final Process proc = pb.start();
+            Process reg = buildProcess(cmd, cacheDir).start();
             synchronized (LOCK) {
-                activeProcess = proc;
-                warpReady = false;
-            }
-
-            Thread reader = new Thread(() -> {
-                try (BufferedReader br = new BufferedReader(
-                        new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        String trimmed = line.trim();
-                        if (!trimmed.isEmpty()) {
-                            LogBus.info("[WARP] " + trimmed);
-                        }
-                    }
-                } catch (IOException ignored) {
+                if (stopping || generation != myGen) {
+                    reg.destroy();
+                    return false;
                 }
-            }, "sb-warp-io");
-            reader.setDaemon(true);
-            reader.start();
-            Thread probeThread = new Thread(() -> {
-                while (true) {
+                activeProcess = reg;
+            }
+            try (OutputStream os = reg.getOutputStream()) {
+                os.write("y\n".getBytes(StandardCharsets.UTF_8));
+                os.flush();
+            } catch (IOException ignored) {
+            }
+            pipeOutput(reg, "sb-warp-reg");
+            int rc = reg.waitFor();
+            if (stopping || generation != myGen) {
+                return false;
+            }
+            if (rc == 0 && configFile.isFile() && configFile.length() > 50) {
+                LogBus.ok("[WARP] MASQUE account registered");
+                return true;
+            }
+            LogBus.error("WARP register failed (exitCode=" + rc +    private static ProcessBuilder buildProcess(List<String> cmd, File cacheDir) {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(cacheDir);
+        pb.environment().put("HOME", cacheDir.getAbsolutePath());
+        pb.environment().put("XDG_CACHE_HOME", cacheDir.getAbsolutePath());
+        pb.environment().put("TMPDIR", cacheDir.getAbsolutePath());
+        pb.redirectErrorStream(true);
+        return pb;
+    }
+
+    private static void pipeOutput(final Process proc, String threadName) {
+        Thread reader = new Thread(() -> {
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty()) {
+                        LogBus.info("[WARP] " + trimmed);
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }, threadName);
+        reader.setDaemon(true);
+        reader.start();
+    }
+
+    private static void startProbe(final Process proc, final int myGen) {
+        Thread probeThread = new Thread(() -> {
+            while (!stopping && generation == myGen) {
+                synchronized (LOCK) {
+                    if (activeProcess != proc) {
+                        return;
+                    }
+                }
+                if (!isActive()) {
+                    return;
+                }
+                try (Socket probe = new Socket()) {
+                    probe.connect(new InetSocketAddress("127.0.0.1", WARP_PORT), 300);
                     synchronized (LOCK) {
-                        if (activeProcess != proc) {
-                            return;
+                        if (activeProcess == proc && !stopping && generation == myGen) {
+                            warpReady = true;
                         }
                     }
-                    if (!isActive()) {
+                    LogBus.ok("WARP MASQUE READY on 127.0.0.1:" + WARP_PORT + " (HTTP/2 TCP:443)");
+                    return;
+                } catch (IOException e) {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
                         return;
                     }
-                    try (Socket probe = new Socket()) {
-                        probe.connect(new InetSocketAddress("127.0.0.1", WARP_PORT), 300);
-                        synchronized (LOCK) {
-                            if (activeProcess == proc) {
-                                warpReady = true;
-                            }
-                        }
-                        LogBus.ok("WARP READY on 127.0.0.1:" + WARP_PORT + " (Split Routing active)");
-                        return;
-                    } catch (IOException e) {
-                        try {
-                            Thread.sleep(500);
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            return;
-                        }
-                    }
-                }
-            }, "sb-warp-probe");
-            probeThread.setDaemon(true);
-            probeThread.start();
-
-            long deadline = System.currentTimeMillis() + 3000L;
-            while (System.currentTimeMillis() < deadline && isActive() && !warpReady) {
-                try {
-                    Thread.sleep(150);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
                 }
             }
-            if (warpReady) {
-                return true;
-            }
-            if (isActive()) {
-                LogBus.info("WARP scanning in background (fallback to ciadpi until ready)");
-                return true;
-            } else {
-                int code = -1;
-                try {
-                    code = proc.exitValue();
-                } catch (IllegalThreadStateException ignored) {
-                }
-                LogBus.error("WARP exited immediately (exitCode=" + code + ")");
-            }
-        } catch (IOException e) {
-            LogBus.error("WARP launch failed: " + e.getMessage());
-        }
-        return false;
+        }, "sb-warp-probe");
+        probeThread.setDaemon(true);
+        probeThread.start();
     }
 
     public static void stop() {
+        stopping = true;
         warpReady = false;
         Process p;
         synchronized (LOCK) {
