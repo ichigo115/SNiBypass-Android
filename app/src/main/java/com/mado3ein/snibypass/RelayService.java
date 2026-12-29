@@ -403,15 +403,21 @@ public final class RelayService {
                 LogBus.warn("[DIAG:DNS_POISON] direct IP looks poisoned: " + req.label());
             }
 
-            String method = cfg.METHOD.toLowerCase(Locale.US);
+                        String method = cfg.METHOD.toLowerCase(Locale.US);
+            int warpPort = WarpEngine.activePort();
+            boolean useWarp = warpPort > 0 && WarpEngine.shouldRouteViaWarp(req.host);
             int ciadpiPort = CiaDpiEngine.activePort();
-            boolean useCiaDpi = "shard-max".equals(method) && ciadpiPort > 0;
+            boolean useCiaDpi = !useWarp && "shard-max".equals(method) && ciadpiPort > 0;
             int timeoutMs = (int) Math.max(1500, cfg.CONNECT_TIMEOUT * 1000.0);
 
-            // Stage 2: TCP connect (either via local ciadpi or direct)
+            // Stage 2: TCP connect (WARP, ciadpi, or direct)
             long t0 = System.nanoTime();
             try {
-                if (useCiaDpi) {
+                if (useWarp) {
+                    upstream = Socks5.connectViaSocks5("127.0.0.1", warpPort, destIp, req.port, timeoutMs);
+                    sockets.add(upstream);
+                    LogBus.ok("[WARP] " + req.host + " -> 127.0.0.1:" + warpPort);
+                } else if (useCiaDpi) {
                     upstream = Socks5.connectViaSocks5("127.0.0.1", ciadpiPort, destIp, req.port, timeoutMs);
                     sockets.add(upstream);
                 } else {
