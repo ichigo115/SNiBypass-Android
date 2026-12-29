@@ -198,7 +198,18 @@ public final class WarpEngine {
                 LogBus.ok("[WARP] MASQUE account registered");
                 return true;
             }
-            LogBus.error("WARP register failed (exitCode=" + rc +    private static ProcessBuilder buildProcess(List<String> cmd, File cacheDir) {
+                        LogBus.error("WARP register failed (exitCode=" + rc + ")");
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            LogBus.error("WARP register error: " + e.getMessage());
+        }
+        return false;
+    }
+
+    private static ProcessBuilder buildProcess(List<String> cmd, File cacheDir) {
+
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(cacheDir);
         pb.environment().put("HOME", cacheDir.getAbsolutePath());
