@@ -24,6 +24,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntSupplier;
 
 /**
  * Dual-mode local TCP relay:
@@ -56,6 +57,10 @@ public final class RelayService {
 
     interface Connector {
         void connect(Socket sock, TargetPool.Target target, int timeoutMs) throws IOException;
+    }
+
+    interface DomainResolver {
+        String resolve(String host, double timeoutSec, int warpPort);
     }
 
     private static final Connector DEFAULT_CONNECTOR = (sock, target, timeoutMs) -> {
@@ -109,6 +114,8 @@ public final class RelayService {
 
     private final Config cfg;
     private final TargetPool pool;
+    private final DomainResolver resolver;
+    private final IntSupplier readyWarpPort;
     private final Object statsLock = new Object();
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
     private volatile Connector connector = DEFAULT_CONNECTOR;
@@ -134,8 +141,14 @@ public final class RelayService {
     private double startedAt;
 
     public RelayService(Config cfg, TargetPool pool) {
+        this(cfg, pool, DpiDiag::resolveCached, WarpEngine::activePort);
+    }
+
+    RelayService(Config cfg, TargetPool pool, DomainResolver resolver, IntSupplier readyWarpPort) {
         this.cfg = cfg;
         this.pool = pool;
+        this.resolver = resolver;
+        this.readyWarpPort = readyWarpPort;
     }
 
     public boolean isRunning() {
@@ -379,9 +392,17 @@ public final class RelayService {
     }
 
     // ------------------------------------------------------------------ VPN Direct SOCKS5 + Diag
+    private void rejectSocks(Socket client, int reply, String message) {
+        bump("failed_conns", 1);
+        LogBus.debug(message);
+        Socks5.sendReply(client, reply);
+    }
+
     private void handleSocksClient(Socket client) {
         Socket upstream = null;
+        sockets.add(client);
         try {
+            if (stopFlag) return;
             bump("connections", 1);
             client.setTcpNoDelay(true);
             client.setKeepAlive(true);
@@ -392,20 +413,38 @@ public final class RelayService {
                 return;
             }
 
-            // Stage 1: Anti-poisoning DoH resolution
-            String destIp = req.isDomain ? DpiDiag.resolveCached(req.host, 4.0) : req.host;
-            if (destIp == null) {
-                bump("failed_conns", 1);
-                Socks5.sendReply(client, 0x04);
+            // mapdns handles the VPN's DNS separately; never forward plain TCP DNS.
+            if (req.port == 53) {
+                rejectSocks(client, 0x02, "[DNS_BLOCKED] plain TCP DNS: " + req.label());
                 return;
             }
-            if (!req.isDomain && DpiDiag.isLikelyPoisonedIp(destIp)) {
-                LogBus.warn("[DIAG:DNS_POISON] direct IP looks poisoned: " + req.label());
+
+            // Known domains and literal addresses are classified before any DNS query.
+            boolean useWarp = WarpEngine.shouldRouteViaWarp(req.host);
+            int warpPort = useWarp ? readyWarpPort.getAsInt() : -1;
+            if (useWarp && warpPort <= 0) {
+                rejectSocks(client, 0x04, "[WARP_UNAVAILABLE] " + req.label());
+                return;
             }
 
-                        String method = cfg.METHOD.toLowerCase(Locale.US);
-            int warpPort = WarpEngine.activePort();
-            boolean useWarp = warpPort > 0 && WarpEngine.shouldRouteViaWarp(req.host);
+            String destIp = req.isDomain ? resolver.resolve(req.host, 4.0, warpPort) : req.host;
+            if (destIp == null || (req.isDomain && Config.parseIpv4(destIp) == null)
+                    || DpiDiag.isLikelyPoisonedIp(destIp)) {
+                rejectSocks(client, 0x04, "[DNS_BLOCKED] no usable address: " + req.label());
+                return;
+            }
+
+            // An unlisted domain may still resolve to an address covered by the WARP ranges.
+            if (!useWarp && WarpEngine.shouldRouteViaWarp(destIp)) {
+                useWarp = true;
+                warpPort = readyWarpPort.getAsInt();
+                if (warpPort <= 0) {
+                    rejectSocks(client, 0x04, "[WARP_UNAVAILABLE] " + req.label());
+                    return;
+                }
+            }
+            if (stopFlag) return;
+            String method = cfg.METHOD.toLowerCase(Locale.US);
             int ciadpiPort = CiaDpiEngine.activePort();
             boolean useCiaDpi = !useWarp && "shard-max".equals(method) && ciadpiPort > 0;
             int timeoutMs = (int) Math.max(1500, cfg.CONNECT_TIMEOUT * 1000.0);
@@ -413,16 +452,17 @@ public final class RelayService {
             // Stage 2: TCP connect (WARP, ciadpi, or direct)
             long t0 = System.nanoTime();
             try {
-                if (useWarp) {
-                    upstream = Socks5.connectViaSocks5("127.0.0.1", warpPort, destIp, req.port, timeoutMs);
+                if (useWarp || useCiaDpi) {
+                    upstream = new Socket();
                     sockets.add(upstream);
-                    LogBus.ok("[WARP] " + req.host + " -> 127.0.0.1:" + warpPort);
-                } else if (useCiaDpi) {
-                    upstream = Socks5.connectViaSocks5("127.0.0.1", ciadpiPort, destIp, req.port, timeoutMs);
-                    sockets.add(upstream);
+                    if (stopFlag) return;
+                    Socks5.connectViaSocks5(upstream, "127.0.0.1", useWarp ? warpPort : ciadpiPort,
+                            destIp, req.port, timeoutMs, timeoutMs);
+                    if (useWarp) LogBus.ok("[WARP] " + req.host + " -> 127.0.0.1:" + warpPort);
                 } else {
                     upstream = new Socket();
                     sockets.add(upstream);
+                    if (stopFlag) return;
                     upstream.setTcpNoDelay(true);
                     upstream.setKeepAlive(true);
                     upstream.connect(new InetSocketAddress(destIp, req.port), timeoutMs);
@@ -436,7 +476,6 @@ public final class RelayService {
             }
 
             Socks5.sendReply(client, 0x00);
-            sockets.add(client);
             bump("active", 1);
             try {
                 boolean expectTls = !useWarp && (req.port == 443 || req.port == 8443);

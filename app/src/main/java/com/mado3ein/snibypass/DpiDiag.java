@@ -2,6 +2,7 @@ package com.mado3ein.snibypass;
 
 import java.io.IOException;
 import java.net.ConnectException;
+import java.net.Proxy;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.util.Locale;
@@ -36,43 +37,29 @@ public final class DpiDiag {
         DNS_CACHE.clear();
     }
 
-    /** Detects common DNS-poisoning / sinkhole IP ranges in Iran. */
+    /** Detects common DNS-poisoning / sinkhole IPv4 addresses. */
     public static boolean isLikelyPoisonedIp(String ip) {
-        if (ip == null) {
-            return false;
-        }
-        return ip.startsWith("10.10.34.")
-                || "0.0.0.0".equals(ip)
-                || "127.0.0.1".equals(ip);
+        Long addr = Config.parseIpv4(ip);
+        return addr != null && ((addr >>> 8) == 0x0a0a22L || addr == 0 || addr == 0x7f000001L);
     }
 
-    /** Resolves a domain via DoH (with 5-minute in-memory cache). */
-    public static String resolveCached(String host, double timeoutSec) {
-        if (host == null || host.isEmpty()) {
-            return null;
-        }
-        if (Config.parseIpv4(host) != null) {
-            if (isLikelyPoisonedIp(host)) {
-                LogBus.warn("[DIAG:DNS_POISON] IP ورودی مشکوک به مسمومیت DNS است: " + host);
-            }
-            return host;
-        }
-        String key = host.toLowerCase(Locale.US);
+    /** DoH only. Keep direct and WARP answers separate, even when they share a resolver. */
+    static String resolveCached(String host, double timeoutSec, int warpPort) {
+        if (host == null || host.isEmpty()) return null;
+        if (Config.parseIpv4(host) != null) return isLikelyPoisonedIp(host) ? null : host;
+        String name = host.toLowerCase(Locale.ROOT);
+        String key = (warpPort > 0 ? "warp:" : "direct:") + name;
         long now = System.currentTimeMillis();
         CacheEntry cached = DNS_CACHE.get(key);
-        if (cached != null && cached.expiresAt > now) {
-            return cached.ip;
-        }
-        Tester.ResolveResult res = Tester.dohResolve(key, timeoutSec);
+        if (cached != null && cached.expiresAt > now) return cached.ip;
+
+        Proxy proxy = warpPort > 0 ? WarpEngine.dnsProxy(warpPort) : Proxy.NO_PROXY;
+        Tester.ResolveResult res = Tester.dohResolveStrict(name, timeoutSec, proxy);
         if (res.ip == null) {
-            LogBus.error("[DIAG:DNS_FAIL] " + key + " -> DoH و DNS پاسخ ندادند (" + res.note + ")");
+            LogBus.error("[DIAG:DNS_FAIL] " + name + " -> DoH (" + res.note + ")");
             return null;
         }
-        if (isLikelyPoisonedIp(res.ip)) {
-            LogBus.warn("[DIAG:DNS_POISON] " + key + " -> " + res.ip + " (از طریق " + res.note + ")");
-        } else {
-            LogBus.debug("[DIAG:DNS_OK] " + key + " -> " + res.ip + " (" + res.note + ")");
-        }
+        LogBus.debug("[DIAG:DNS_OK] " + name + " -> " + res.ip + " (" + res.note + ")");
         DNS_CACHE.put(key, new CacheEntry(res.ip, res.note, now + DNS_TTL_MS));
         return res.ip;
     }

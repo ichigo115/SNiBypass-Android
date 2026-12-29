@@ -10,6 +10,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
@@ -66,17 +67,37 @@ public final class Tester {
     }
 
     public static ResolveResult dohResolve(String domain, double timeoutSec) {
+        ResolveResult doh = dohResolveStrict(domain, timeoutSec, Proxy.NO_PROXY);
+        if (doh.ip != null) return doh;
         List<String> errors = new ArrayList<>();
-        String[] endpoints = {
-                "https://1.1.1.1/dns-query",
-                "https://1.0.0.1/dns-query",
-                "https://8.8.8.8/dns-query"
-        };
+        errors.add(doh.note);
+        // Only the interactive diagnostic path uses the OS resolver. RelayService never calls this.
+        try {
+            InetAddress[] addrs = InetAddress.getAllByName(domain);
+            for (InetAddress addr : addrs) {
+                String ip = addr.getHostAddress();
+                if (Config.parseIpv4(ip) != null) {
+                    return new ResolveResult(ip, "system-dns");
+                }
+            }
+            errors.add("system-dns: no IPv4 record");
+        } catch (Exception e) {
+            errors.add("system-dns: " + e.getMessage());
+        }
+        return new ResolveResult(null, String.join("; ", errors));
+    }
+
+    static ResolveResult dohResolveStrict(String domain, double timeoutSec, Proxy proxy) {
+        List<String> errors = new ArrayList<>();
+        // Literal HTTPS endpoints avoid bootstrap DNS. A WARP request uses only the WARP SOCKS proxy.
+        String[] endpoints = {"https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query"};
         for (String endpoint : endpoints) {
             HttpURLConnection conn = null;
             try {
                 String url = endpoint + "?name=" + URLEncoder.encode(domain, "UTF-8") + "&type=A";
-                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn = (HttpURLConnection) new URL(url).openConnection(proxy);
+                conn.setInstanceFollowRedirects(false);
+                conn.setUseCaches(false);
                 conn.setConnectTimeout((int) Math.max(500, timeoutSec * 1000));
                 conn.setReadTimeout((int) Math.max(500, timeoutSec * 1000));
                 conn.setRequestProperty("Accept", "application/dns-json");
@@ -100,20 +121,9 @@ public final class Tester {
                     }
                 }
                 String body = out.toString("UTF-8");
-                JSONObject payload = new JSONObject(body);
-                JSONArray answers = payload.optJSONArray("Answer");
-                if (answers != null) {
-                    for (int i = 0; i < answers.length(); i++) {
-                        JSONObject ans = answers.optJSONObject(i);
-                        if (ans != null && ans.optInt("type", 0) == 1) {
-                            String ip = ans.optString("data", "");
-                            if (Config.parseIpv4(ip) != null) {
-                                return new ResolveResult(ip, endpoint);
-                            }
-                        }
-                    }
-                }
-                errors.add(endpoint + ": no A record");
+                String ip = firstUsableARecord(new JSONObject(body));
+                if (ip != null) return new ResolveResult(ip, endpoint);
+                errors.add(endpoint + ": no usable A record");
             } catch (Exception e) {
                 errors.add(endpoint + ": " + e.getClass().getSimpleName());
             } finally {
@@ -122,19 +132,21 @@ public final class Tester {
                 }
             }
         }
-        try {
-            InetAddress[] addrs = InetAddress.getAllByName(domain);
-            for (InetAddress addr : addrs) {
-                String ip = addr.getHostAddress();
-                if (Config.parseIpv4(ip) != null) {
-                    return new ResolveResult(ip, "system-dns");
-                }
-            }
-            errors.add("system-dns: no IPv4 record");
-        } catch (Exception e) {
-            errors.add("system-dns: " + e.getMessage());
-        }
         return new ResolveResult(null, String.join("; ", errors));
+    }
+
+    static String firstUsableARecord(JSONObject payload) {
+        if (payload.optInt("Status", -1) != 0 || payload.optBoolean("TC")) return null;
+        JSONArray answers = payload.optJSONArray("Answer");
+        if (answers == null) return null;
+        for (int i = 0; i < answers.length(); i++) {
+            JSONObject ans = answers.optJSONObject(i);
+            if (ans != null && ans.optInt("type", 0) == 1) {
+                String ip = ans.optString("data", "");
+                if (Config.parseIpv4(ip) != null && !DpiDiag.isLikelyPoisonedIp(ip)) return ip;
+            }
+        }
+        return null;
     }
 
     public static ResolveResult resolve(String domain, double timeoutSec) {

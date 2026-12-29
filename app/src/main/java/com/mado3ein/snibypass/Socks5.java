@@ -105,19 +105,24 @@ public final class Socks5 {
     }
 
     /**
-     * Connects to a local SOCKS5 proxy (e.g. libciadpi.so) and requests TCP CONNECT
-     * to a pre-resolved IPv4 (so DNS resolution stays on our DoH cache).
+     * Connects to a local SOCKS5 proxy without resolving the target on the client.
+     * Send pre-resolved IPs to L4 usque and ciadpi.
      */
     public static Socket connectViaSocks5(String proxyHost, int proxyPort,
                                           String destIp, int destPort,
                                           int timeoutMs) throws IOException {
-        Socket sock = new Socket();
+        return connectViaSocks5(new Socket(), proxyHost, proxyPort, destIp, destPort, timeoutMs, timeoutMs);
+    }
+
+    // A caller-owned socket lets the WARP supervisor cancel an in-flight readiness probe.
+    static Socket connectViaSocks5(Socket sock, String proxyHost, int proxyPort,
+                                  String destIp, int destPort, int connectMs, int readMs) throws IOException {
         boolean ok = false;
         try {
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
-            sock.connect(new InetSocketAddress(proxyHost, proxyPort), timeoutMs);
-            sock.setSoTimeout(timeoutMs);
+            sock.connect(new InetSocketAddress(proxyHost, proxyPort), connectMs);
+            sock.setSoTimeout(readMs);
 
             OutputStream out = sock.getOutputStream();
             DataInputStream in = new DataInputStream(sock.getInputStream());
@@ -128,7 +133,7 @@ public final class Socks5 {
             int v = in.readUnsignedByte();
             int m = in.readUnsignedByte();
             if (v != 0x05 || m != 0x00) {
-                throw new IOException("ciadpi SOCKS5 handshake rejected (" + v + "/" + m + ")");
+                throw new IOException("SOCKS5 handshake rejected (" + v + "/" + m + ")");
             }
 
             // CONNECT request using IPv4 if valid, otherwise DOMAIN
@@ -144,8 +149,16 @@ public final class Socks5 {
                         (byte) (destPort & 0xFF)
                 };
                 out.write(req);
+            } else if (destIp.indexOf(':') >= 0 && destIp.matches("[0-9A-Fa-f:.]+")) {
+                // Java parses a colon-containing literal without doing name lookup.
+                byte[] addr = InetAddress.getByName(destIp).getAddress();
+                out.write(new byte[]{0x05, 0x01, 0x00, (byte) (addr.length == 16 ? 0x04 : 0x01)});
+                out.write(addr);
+                out.write((destPort >> 8) & 0xFF);
+                out.write(destPort & 0xFF);
             } else {
                 byte[] dom = destIp.getBytes(StandardCharsets.US_ASCII);
+                if (dom.length < 1 || dom.length > 255) throw new IOException("Invalid SOCKS5 hostname");
                 byte[] req = new byte[7 + dom.length];
                 req[0] = 0x05;
                 req[1] = 0x01;
