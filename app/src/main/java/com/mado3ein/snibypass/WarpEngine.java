@@ -128,4 +128,43 @@ public final class WarpEngine {
 
             // Wait up to 4s for WARP SOCKS5 to bind
             long deadline = System.currentTimeMillis() + 4000L;
-            while (System.currentTime
+                        while (System.currentTimeMillis() < deadline && isActive()) {
+                try (Socket probe = new Socket()) {
+                    probe.connect(new InetSocketAddress("127.0.0.1", WARP_PORT), 200);
+                    LogBus.ok("WARP active on 127.0.0.1:" + WARP_PORT + " (Split Routing ready)");
+                    return true;
+                } catch (IOException e) {
+                    try {
+                        Thread.sleep(150);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            if (isActive()) {
+                LogBus.info("WARP starting in background on 127.0.0.1:" + WARP_PORT);
+                return true;
+            }
+        } catch (IOException e) {
+            LogBus.error("WARP launch failed: " + e.getMessage());
+        }
+        return false;
+    }
+
+    public static void stop() {
+        Process p;
+        synchronized (LOCK) {
+            p = activeProcess;
+            activeProcess = null;
+        }
+        if (p != null) {
+            try {
+                p.destroy();
+            } catch (RuntimeException ignored) {
+            }
+            LogBus.info("WARP stopped");
+        }
+    }
+}
+
